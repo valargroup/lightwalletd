@@ -6,50 +6,6 @@ and this library adheres to Rust's notion of
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 The most recent changes are listed first.
 
-## [Unreleased]
-
-### Added
-
-- Lightwalletd parses ZIP 248 v7 transactions in the `zip248-pre765` layout
-  with the local-network version group ID `0xFFFFFFF7`. It decodes the
-  transparent, coinbase, Sapling, Orchard and Ironwood bundles, including the
-  post-quantum (PQ) inputs and outputs at the end of the transparent bundle
-  (Common PR #774), and skips bundle types it does not know. A v7 coinbase
-  transaction's block height comes from its coinbase bundle.
-
-- Compact transactions carry the PQ inputs and outputs of the transparent
-  bundle in `pqVin` and `pqVout`. `pqVout[k].index` is the output's outpoint
-  index `n + j`, where `n` is the legacy output count of the transparent
-  bundle. `GetBlockRange` and `GetMempoolTx` return them when `poolTypes`
-  names `PQ_TRANSPARENT`, and `GetBlock` always returns them. Part of
-  `lightwallet-protocol` v0.7.0-pq.0, which `GetLightdInfo` now reports.
-
-- The transparent address methods accept post-quantum (PQ) addresses as well as
-  t-addresses: `GetTaddressTxids`, `GetTaddressTransactions`,
-  `GetTaddressBalance`, `GetTaddressBalanceStream`, `GetAddressUtxos` and
-  `GetAddressUtxosStream`. A PQ address is a ZIP 316 Revision 2 Unified
-  Address whose only data item is one PQ receiver (typecode 0x04,
-  provisional). Its human-readable part must be the served chain's: `tu`
-  (Mainnet), `turegtest` (Regtest) or `tutest` (other test networks).
-  Address Expiry items are accepted and ignored, and any other
-  MUST-understand item makes the address invalid. Lightwalletd rejects a
-  string over 256 characters before decoding it, and rejects an invalid,
-  wrong-network or other Unified Address with `InvalidArgument`. It sends a
-  valid PQ address to the node as its canonical string, lowercase and without
-  metadata items, so two strings that name one key are sent once. Package
-  `pqaddress` carries its own BLAKE2b, because F4Jumble needs a
-  personalization that `golang.org/x/crypto/blake2b` lacks.
-
-- `GetLightdInfo` reports `pqTransparentSupport`. Lightwalletd probes the node
-  with `getaddressbalance` and a zero-commitment PQ address at startup and
-  every minute after. A JSON-RPC error means no support. Without support, a
-  valid PQ address gets `Unimplemented` and does not reach the node. Darkside
-  mode reports support after `Reset`.
-
-- A UTXO reply for a PQ coin has an empty `script` and sets `pq` to the
-  format, scheme and commitment that its address encodes. Its `index` is the
-  outpoint index `n + j`.
-
 ## [0.6.3] - 2026-11-24
 
 ### Added
