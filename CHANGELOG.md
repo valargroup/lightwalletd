@@ -8,16 +8,18 @@ and this library adheres to Rust's notion of
 ## [v0.7.0-pq.0] - 2026-12-04
 
 This is a pre-release of the valargroup fork for the post-quantum transparent
-pilot on Regtest. Bundle type 7 is not yet registered in ZIP 248, so field
-numbers and names may change before an upstream release.
+pilot on Regtest. The PQ transaction layout (PQ input and output lists in the
+v7 transparent bundle, Common #774) is a draft pending the ZIP 248 owners, so
+field numbers and names may change before an upstream release.
 
 ### Added
 - `compact_formats.CompactPqTxOut`, which represents an output of the
-  post-quantum (PQ) transparent bundle of a v7 transaction. Its `index` is the
-  output's index `n + j` in its transaction's outpoint space. Its fields are
-  `value` (1), `format` (2), `scheme` (3), `commitment` (4) and `index` (5).
+  post-quantum (PQ) output list of a v7 transaction's transparent bundle. Its
+  `index` is the output's index `n + j` in its transaction's outpoint space.
+  Its fields are `value` (1), `format` (2), `scheme` (3), `commitment` (4) and
+  `index` (5).
 - `compact_formats.CompactTx` has added fields `pqVin` and `pqVout`, which
-  represent the inputs and outputs of the PQ transparent bundle.
+  represent the PQ inputs and outputs of the transparent bundle.
 - `service.PoolType` has added value `PQ_TRANSPARENT`, which selects `pqVin`
   and `pqVout`. A server that does not serve PQ transparent data must reject a
   `GetBlockRange` or `GetMempoolTx` request that names it.
