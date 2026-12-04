@@ -5,6 +5,31 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this library adheres to Rust's notion of
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v0.7.0-pq.0] - 2026-12-04
+
+This is a pre-release of the valargroup fork for the post-quantum transparent
+pilot on Regtest. Bundle type 7 is not yet registered in ZIP 248, so field
+numbers and names may change before an upstream release.
+
+### Added
+- `compact_formats.CompactPqTxOut`, which represents an output of the
+  post-quantum (PQ) transparent bundle of a v7 transaction. Its `index` is the
+  output's index `n + j` in its transaction's outpoint space.
+- `compact_formats.CompactTx` has added fields `pqVin` and `pqVout`, which
+  represent the inputs and outputs of the PQ transparent bundle.
+- `service.PoolType` has added value `PQ_TRANSPARENT`, which selects `pqVin`
+  and `pqVout`. A server that does not serve PQ transparent data must reject a
+  `GetBlockRange` or `GetMempoolTx` request that names it.
+
+### Changed
+- `GetBlock` returns `pqVin` and `pqVout`. `GetBlockRangeNullifiers` ignores
+  `PQ_TRANSPARENT`.
+- `CompactTxIn.prevoutIndex` is documented as an index in the outpoint space,
+  which PQ outputs share with transparent outputs.
+- `CompactTx.fee` documents the explicit fee of a v7 transaction: the negated
+  fee-bundle delta, available to stateless servers too. A coinbase
+  transaction pays no fee.
+
 ## [v0.6.0] - 2026-10-19
 
 ### Added
