@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/zcash/lightwalletd/hash32"
+	"github.com/zcash/lightwalletd/walletrpc"
 )
 
 // v7Vectors holds fixed v7 transactions from Common (see "source" in the
@@ -623,23 +624,65 @@ func TestV7BlockRejectsCoinbaseWithoutCoinbaseBundle(t *testing.T) {
 }
 
 func TestV7PQVectorToCompact(t *testing.T) {
-	// Compact transactions carry no PQ data. The mixed vector's compact form
-	// holds only its legacy inputs and outputs: PQ inputs never go to vin.
-	raw, _ := pqVector(t, loadV7Vectors(t), "mixed")
-	ctx := parseV7Tx(t, raw).ToCompact(1, false)
-	if len(ctx.Vin) != 1 || !bytes.Equal(ctx.Vin[0].PrevoutTxid, bytes.Repeat([]byte{0x01}, 32)) || ctx.Vin[0].PrevoutIndex != 0 {
-		t.Errorf("vin %v", ctx.Vin)
+	// The legacy transparent fields hold only the legacy inputs and outputs:
+	// PQ inputs never go to vin. PQ output j has outpoint index n + j, where
+	// n is the legacy output count. Common's pq_vectors.rs pins the mixed
+	// vector's PQ outpoints as (txid, 2) and (txid, 3).
+	for _, c := range []struct {
+		name       string
+		vin        []txIn
+		vout       []txOut
+		pqVin      []txIn
+		pqVout     []pqTxOut
+		firstPQOut uint32
+	}{
+		{"legacy-only", pqVectorTransparentIn, pqVectorTransparentOut, nil, nil, 2},
+		{"mixed", pqVectorTransparentIn, pqVectorTransparentOut, pqVectorPQIn, pqVectorPQOut, 2},
+		{"PQ-only", nil, nil, pqVectorPQIn, pqVectorPQOut, 0},
+		{"PQ-outputs", pqVectorTransparentIn, nil, nil, pqOutputsVectorPQOut, 0},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			raw, txid := pqVector(t, loadV7Vectors(t), c.name)
+			tx := parseV7Tx(t, raw)
+			tx.SetTxID(hash32.FromSlice(txid))
+			ctx := tx.ToCompact(1, false)
+			if ctx.Index != 1 || !bytes.Equal(ctx.Txid, txid) {
+				t.Fatalf("index %d, txid %x", ctx.Index, ctx.Txid)
+			}
+			checkCompactTxIns(t, "transparent", ctx.Vin, c.vin)
+			if len(ctx.Vout) != len(c.vout) {
+				t.Fatalf("%d transparent outputs, want %d", len(ctx.Vout), len(c.vout))
+			}
+			for i, want := range c.vout {
+				if have := ctx.Vout[i]; have.Value != want.Value || !bytes.Equal(have.ScriptPubKey, want.Script) {
+					t.Errorf("transparent output %d: %v", i, have)
+				}
+			}
+			checkCompactTxIns(t, "PQ", ctx.PqVin, c.pqVin)
+			if len(ctx.PqVout) != len(c.pqVout) {
+				t.Fatalf("%d PQ outputs, want %d", len(ctx.PqVout), len(c.pqVout))
+			}
+			for j, want := range c.pqVout {
+				have := ctx.PqVout[j]
+				if have.Index != c.firstPQOut+uint32(j) || have.Value != want.Value ||
+					have.Format != uint32(want.Format) || have.Scheme != uint32(want.Scheme) ||
+					!bytes.Equal(have.Commitment, want.Commitment) {
+					t.Errorf("PQ output %d: %v", j, have)
+				}
+			}
+		})
 	}
-	if len(ctx.Vout) != 2 || ctx.Vout[0].Value != 300 || ctx.Vout[1].Value != 200 {
-		t.Errorf("vout %v", ctx.Vout)
-	}
+}
 
-	// A transaction with only PQ inputs and outputs has an empty compact
-	// form.
-	raw, _ = pqVector(t, loadV7Vectors(t), "PQ-only")
-	ctx = parseV7Tx(t, raw).ToCompact(1, false)
-	if len(ctx.Vin)+len(ctx.Vout)+len(ctx.Spends)+len(ctx.Outputs)+len(ctx.Actions)+len(ctx.IronwoodActions) != 0 {
-		t.Errorf("PQ-only compact tx %v", ctx)
+func checkCompactTxIns(t *testing.T, kind string, have []*walletrpc.CompactTxIn, want []txIn) {
+	t.Helper()
+	if len(have) != len(want) {
+		t.Fatalf("%s inputs: have %d, want %d", kind, len(have), len(want))
+	}
+	for i := range want {
+		if !bytes.Equal(have[i].PrevoutTxid, hash32.ToSlice(want[i].PrevTxHash)) || have[i].PrevoutIndex != want[i].PrevTxOutIndex {
+			t.Errorf("%s input %d: %x:%d", kind, i, have[i].PrevoutTxid, have[i].PrevoutIndex)
+		}
 	}
 }
 
@@ -668,14 +711,20 @@ func TestV7CompactBlockWithPQ(t *testing.T) {
 	if len(rest) != 0 {
 		t.Fatalf("%d bytes left over", len(rest))
 	}
+	if block.GetHeight() != int(height) {
+		t.Fatalf("height %d, want %d", block.GetHeight(), height)
+	}
 	cb := block.ToCompact()
 	if cb.Height != uint64(height) || len(cb.Vtx) != 2 {
 		t.Fatalf("height %d, %d transactions", cb.Height, len(cb.Vtx))
 	}
-	if c := cb.Vtx[0]; len(c.Vin) != 0 || len(c.Vout) != 0 {
+	// The coinbase pays a PQ output at index 0 and spends nothing.
+	if c := cb.Vtx[0]; len(c.Vin) != 0 || len(c.PqVin) != 0 || len(c.PqVout) != 1 ||
+		c.PqVout[0].Index != 0 || c.PqVout[0].Value != 400 {
 		t.Errorf("coinbase compact tx %v", c)
 	}
-	if c := cb.Vtx[1]; c.Index != 1 || len(c.Vin) != 1 || len(c.Vout) != 2 {
+	if c := cb.Vtx[1]; c.Index != 1 || len(c.Vin) != 1 || len(c.Vout) != 2 || len(c.PqVin) != 2 ||
+		len(c.PqVout) != 2 || c.PqVout[0].Index != 2 || c.PqVout[1].Index != 3 {
 		t.Errorf("PQ compact tx %v", c)
 	}
 }
