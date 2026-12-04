@@ -13,11 +13,14 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	dto "github.com/prometheus/client_model/go"
 	"github.com/sirupsen/logrus"
+	"github.com/zcash/lightwalletd/hash32"
 	"github.com/zcash/lightwalletd/parser"
 	"github.com/zcash/lightwalletd/walletrpc"
 	"google.golang.org/grpc/codes"
@@ -124,6 +127,8 @@ func resetGlobals() {
 	g_lastTime = time.Time{}
 	g_txidSeen = map[txid]struct{}{}
 	g_txList = nil
+	g_refreshing = false
+	g_generation = 0
 }
 
 // ------------------------------------------ GetLightdInfo()
@@ -425,6 +430,90 @@ func blockIngestorStub(ctx context.Context, method string, params []json.RawMess
 	}
 	testT.Error("blockIngestorStub called too many times")
 	return nil, nil
+}
+
+// blockIngestorRetryStub fails getbestblockhash twice (as a node returning
+// HTTP 429 under load would), then reports the tip lightwalletd already has.
+func blockIngestorRetryStub(ctx context.Context, method string, params []json.RawMessage) (json.RawMessage, error) {
+	step++
+	if method != "getbestblockhash" {
+		testT.Fatal("unexpected method", method)
+	}
+	switch step {
+	case 1:
+		checkSleepMethod(0, 0, "getbestblockhash", method)
+		return nil, errors.New("status code: 429, response: \"Too many connections. Please try again later.\"")
+	case 2:
+		checkSleepMethod(1, 1, "getbestblockhash", method)
+		return nil, errors.New("status code: 429, response: \"Too many connections. Please try again later.\"")
+	case 3:
+		checkSleepMethod(2, 3, "getbestblockhash", method)
+		// Matches the (empty) cache's latest hash, so the ingestor considers itself synced.
+		r, _ := json.Marshal(hash32.Encode(hash32.Reverse(testcache.GetLatestHash())))
+		return r, nil
+	}
+	testT.Error("blockIngestorRetryStub called too many times")
+	return nil, nil
+}
+
+func TestBlockIngestorRetriesGetbestblockhash(t *testing.T) {
+	testT = t
+	RawRequest = blockIngestorRetryStub
+	defer resetGlobals()
+	Time.Sleep = sleepStub
+	Time.Now = nowStub
+	os.RemoveAll(unitTestPath)
+	testcache = NewBlockCache(unitTestPath, unitTestChain, 380640, -1)
+	bestBlockHashLastSuccess.Set(0)
+	// Must not exit (Log.Fatal) on the failures; three iterations then return.
+	BlockIngestor(testcache, 3)
+	if step != 3 {
+		t.Error("unexpected final step", step)
+	}
+	// 1s + 2s backoff, then the 2s synced wait.
+	if sleepCount != 3 || sleepDuration != 5*time.Second {
+		t.Error("unexpected sleeps", sleepCount, sleepDuration)
+	}
+	// Set only by the successful call, made after the 1s + 2s backoff.
+	var m dto.Metric
+	if err := bestBlockHashLastSuccess.Write(&m); err != nil {
+		t.Fatal(err)
+	}
+	if got, expected := m.GetGauge().GetValue(), float64(time.Time{}.Add(3*time.Second).Unix()); got != expected {
+		t.Error("unexpected last success timestamp", got, expected)
+	}
+	os.RemoveAll(unitTestPath)
+}
+
+func TestBestBlockHashRetryDelay(t *testing.T) {
+	// These are the expected delays on each retry
+	expectedList := []time.Duration{1, 1, 2, 4, 8, 16, 30, 30}
+	for failures, expected := range expectedList {
+		expected *= time.Second
+		if got := bestBlockHashRetryDelay(failures); got != expected {
+			t.Errorf("bestBlockHashRetryDelay(%d) = %v, expected %v", failures, got, expected)
+		}
+	}
+	// A large failure count must not overflow the shift.
+	if got := bestBlockHashRetryDelay(100); got != 30*time.Second {
+		t.Errorf("bestBlockHashRetryDelay(100) = %v, expected 30s", got)
+	}
+}
+
+func TestBestBlockHashLogLevel(t *testing.T) {
+	for _, tc := range []struct {
+		failingFor time.Duration
+		expected   logrus.Level
+	}{
+		{0, logrus.WarnLevel},
+		{bestBlockHashErrorAfter - time.Second, logrus.WarnLevel},
+		{bestBlockHashErrorAfter, logrus.ErrorLevel},
+		{time.Hour, logrus.ErrorLevel},
+	} {
+		if got := bestBlockHashLogLevel(tc.failingFor); got != tc.expected {
+			t.Errorf("bestBlockHashLogLevel(%v) = %v, expected %v", tc.failingFor, got, tc.expected)
+		}
+	}
 }
 
 func TestBlockIngestor(t *testing.T) {
@@ -1164,5 +1253,93 @@ func TestFilterTxPoolIronwood(t *testing.T) {
 	defaultFiltered := filterBlockPool([]*walletrpc.CompactTx{tx}, nil)
 	if len(defaultFiltered) != 1 || len(defaultFiltered[0].IronwoodActions) != 1 {
 		t.Fatal("default shielded filter should keep ironwood actions")
+	}
+}
+
+func TestCanonicalPoolTypes(t *testing.T) {
+	S, O := walletrpc.PoolType_SAPLING, walletrpc.PoolType_ORCHARD
+	invalid := walletrpc.PoolType_POOL_TYPE_INVALID
+	many := make([]walletrpc.PoolType, 1_000_000)
+	for i := range many {
+		many[i] = S
+	}
+	manyUnknown := make([]walletrpc.PoolType, 1_000_000)
+	for i := range manyUnknown {
+		manyUnknown[i] = walletrpc.PoolType(100 + i)
+	}
+	for _, tc := range []struct {
+		name     string
+		in       []walletrpc.PoolType
+		expected []walletrpc.PoolType
+	}{
+		{"empty stays empty", nil, []walletrpc.PoolType{}},
+		{"repeats removed", []walletrpc.PoolType{S, S, O, S}, []walletrpc.PoolType{S, O}},
+		{"invalid kept", []walletrpc.PoolType{invalid, S, invalid}, []walletrpc.PoolType{invalid, S}},
+		{"unknown kept", []walletrpc.PoolType{99}, []walletrpc.PoolType{99}},
+		{"unknowns collapse", []walletrpc.PoolType{99, 100, S, 101}, []walletrpc.PoolType{99, S}},
+		{"a million repeats", many, []walletrpc.PoolType{S}},
+		{"a million distinct unknowns", manyUnknown, []walletrpc.PoolType{100}},
+	} {
+		if got := CanonicalPoolTypes(tc.in); !slices.Equal(got, tc.expected) {
+			t.Errorf("%s: got %v, expected %v", tc.name, got, tc.expected)
+		}
+	}
+}
+
+// Canonicalizing must not change which parts of a transaction are returned.
+func TestCanonicalPoolTypesKeepsFiltering(t *testing.T) {
+	tx := &walletrpc.CompactTx{
+		Vout:            []*walletrpc.TxOut{{Value: 1}},
+		Outputs:         []*walletrpc.CompactSaplingOutput{{}},
+		Actions:         []*walletrpc.CompactOrchardAction{{}},
+		IronwoodActions: []*walletrpc.CompactOrchardAction{{}},
+	}
+	shape := func(vtx []*walletrpc.CompactTx) string {
+		if len(vtx) == 0 {
+			return "none"
+		}
+		x := vtx[0]
+		return fmt.Sprint(len(x.Vout), len(x.Outputs), len(x.Actions), len(x.IronwoodActions))
+	}
+	for _, in := range [][]walletrpc.PoolType{
+		nil,
+		{walletrpc.PoolType_SAPLING, walletrpc.PoolType_SAPLING},
+		{walletrpc.PoolType_TRANSPARENT, walletrpc.PoolType_IRONWOOD, walletrpc.PoolType_TRANSPARENT},
+		{99},
+		{99, walletrpc.PoolType_ORCHARD, 100},
+	} {
+		before := shape(filterBlockPool([]*walletrpc.CompactTx{tx}, in))
+		after := shape(filterBlockPool([]*walletrpc.CompactTx{tx}, CanonicalPoolTypes(in)))
+		if before != after {
+			t.Errorf("pool types %v: filtering changed from %s to %s", in, before, after)
+		}
+	}
+}
+
+func TestGetBlockRangeCanonicalizesPoolTypes(t *testing.T) {
+	testT = t
+	RawRequest = getblockStub
+	defer resetGlobals()
+	os.RemoveAll(unitTestPath)
+	testcache = NewBlockCache(unitTestPath, unitTestChain, 380640, 0)
+	defer os.RemoveAll(unitTestPath)
+	poolTypes := make([]walletrpc.PoolType, 100_000)
+	for i := range poolTypes {
+		poolTypes[i] = walletrpc.PoolType_SAPLING
+	}
+	span := &walletrpc.BlockRange{
+		Start:     &walletrpc.BlockID{Height: 380640},
+		End:       &walletrpc.BlockID{Height: 380640},
+		PoolTypes: poolTypes,
+	}
+	blockChan := make(chan *walletrpc.CompactBlock)
+	errChan := make(chan error)
+	go GetBlockRange(context.Background(), testcache, blockChan, errChan, span)
+	<-blockChan
+	if err := <-errChan; err != nil {
+		t.Fatal(err)
+	}
+	if len(span.PoolTypes) != 1 {
+		t.Fatalf("GetBlockRange filtered against %d pool types, expected 1", len(span.PoolTypes))
 	}
 }

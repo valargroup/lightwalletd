@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/btcsuite/btcd/btcjson"
 	"github.com/zcash/lightwalletd/hash32"
 	"github.com/zcash/lightwalletd/parser"
 	"github.com/zcash/lightwalletd/walletrpc"
@@ -410,6 +411,10 @@ func DarksideStageBlocks(url string) error {
 		return err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("download darkside data: HTTP %s", resp.Status)
+	}
+
 	// some blocks are too large, especially when encoded in hex, for the
 	// default buffer size, so set up a larger one; 8mb should be enough.
 	scan := bufio.NewScanner(resp.Body)
@@ -769,6 +774,14 @@ func darksideRawRequest(method string, params []json.RawMessage) (json.RawMessag
 
 		return json.Marshal(zcashdTreeState)
 
+	case "getstandardfee":
+		// Nothing to stage. Return the post-ZIP-2009 marginal fee,
+		// estimator version 0 (static).
+		return json.Marshal(struct {
+			StandardFee uint64 `json:"standard_fee"`
+			Version     uint32 `json:"version"`
+		}{1000, 0})
+
 	case "z_getsubtreesbyindex":
 		// This is implemented by DarksideGetSubtreeRoots().
 		return nil, errors.New("z_getsubtreesbyindex should never be called")
@@ -895,7 +908,7 @@ func darksideGetRawTransaction(params []json.RawMessage) (json.RawMessage, error
 			return marshalReply(tx, int(entry.Height)), nil
 		}
 	}
-	return nil, errors.New("-5: No information available about transaction")
+	return nil, btcjson.NewRPCError(btcjson.ErrRPCNoTxInfo, "No information available about transaction")
 }
 
 // DarksideStageTransaction adds the given transaction to the staging area.
@@ -944,6 +957,10 @@ func DarksideStageTransactionsURL(height int, url string) error {
 		return err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("download darkside data: HTTP %s", resp.Status)
+	}
+
 	// some blocks are too large, especially when encoded in hex, for the
 	// default buffer size, so set up a larger one; 8mb should be enough.
 	scan := bufio.NewScanner(resp.Body)

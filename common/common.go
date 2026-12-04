@@ -16,6 +16,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/promauto"
 	"github.com/sirupsen/logrus"
 	"github.com/zcash/lightwalletd/hash32"
 	"github.com/zcash/lightwalletd/parser"
@@ -46,31 +48,38 @@ var (
 // in lockstep with the lightwallet-protocol subtree under
 // lightwallet-protocol/ - and only once the server actually serves everything
 // the named version specifies.
-const LightwalletProtocolVersion = "v0.5.0"
+const LightwalletProtocolVersion = "v0.6.0"
 
 type Options struct {
-	GRPCBindAddr        string `json:"grpc_bind_address,omitempty"`
-	GRPCLogging         bool   `json:"grpc_logging_insecure,omitempty"`
-	HTTPBindAddr        string `json:"http_bind_address,omitempty"`
-	TLSCertPath         string `json:"tls_cert_path,omitempty"`
-	TLSKeyPath          string `json:"tls_cert_key,omitempty"`
-	LogLevel            uint64 `json:"log_level,omitempty"`
-	LogFile             string `json:"log_file,omitempty"`
-	ZcashConfPath       string `json:"zcash_conf,omitempty"`
-	RPCUser             string `json:"rpcuser"`
-	RPCPassword         string `json:"rpcpassword"`
-	RPCHost             string `json:"rpchost"`
-	RPCPort             string `json:"rpcport"`
-	NoBackendCheck      bool   `json:"no_backend_check,omitempty"`
-	NoTLSVeryInsecure   bool   `json:"no_tls_very_insecure,omitempty"`
-	GenCertVeryInsecure bool   `json:"gen_cert_very_insecure,omitempty"`
-	Redownload          bool   `json:"redownload"`
-	NoCache             bool   `json:"nocache"`
-	SyncFromHeight      int    `json:"sync_from_height"`
-	DataDir             string `json:"data_dir"`
-	PingEnable          bool   `json:"ping_enable"`
-	Darkside            bool   `json:"darkside"`
-	DarksideTimeout     uint64 `json:"darkside_timeout"`
+	GRPCBindAddr             string `json:"grpc_bind_address,omitempty"`
+	GRPCLogging              bool   `json:"grpc_logging_insecure,omitempty"`
+	GRPCMaxConcurrentStreams uint64 `json:"grpc_max_concurrent_streams,omitempty"`
+	MaxConcurrentBlockRange  uint64 `json:"max_concurrent_blockrange,omitempty"`
+	ClientStreamIdleTimeout  uint64 `json:"client_stream_idle_timeout,omitempty"`
+	MaxConcurrentSendTxMiB   uint64 `json:"max_concurrent_sendtx_mib,omitempty"`
+	MaxConcurrentRecv        uint64 `json:"max_concurrent_recv,omitempty"`
+	MaxStreamRPCs            uint64 `json:"max_concurrent_stream_rpcs,omitempty"`
+	MaxStreamRPCsPerIP       uint64 `json:"max_concurrent_stream_rpcs_per_ip,omitempty"`
+	HTTPBindAddr             string `json:"http_bind_address,omitempty"`
+	TLSCertPath              string `json:"tls_cert_path,omitempty"`
+	TLSKeyPath               string `json:"tls_cert_key,omitempty"`
+	LogLevel                 uint64 `json:"log_level,omitempty"`
+	LogFile                  string `json:"log_file,omitempty"`
+	ZcashConfPath            string `json:"zcash_conf,omitempty"`
+	RPCUser                  string `json:"rpcuser"`
+	RPCPassword              string `json:"rpcpassword"`
+	RPCHost                  string `json:"rpchost"`
+	RPCPort                  string `json:"rpcport"`
+	NoBackendCheck           bool   `json:"no_backend_check,omitempty"`
+	NoTLSVeryInsecure        bool   `json:"no_tls_very_insecure,omitempty"`
+	GenCertVeryInsecure      bool   `json:"gen_cert_very_insecure,omitempty"`
+	Redownload               bool   `json:"redownload"`
+	NoCache                  bool   `json:"nocache"`
+	SyncFromHeight           int    `json:"sync_from_height"`
+	DataDir                  string `json:"data_dir"`
+	PingEnable               bool   `json:"ping_enable"`
+	Darkside                 bool   `json:"darkside"`
+	DarksideTimeout          uint64 `json:"darkside_timeout"`
 }
 
 // RawRequest points to the function to send an RPC request to zcashd;
@@ -273,7 +282,11 @@ func FirstRPC() {
 }
 
 func GetBlockChainInfo() (*ZcashdRpcReplyGetblockchaininfo, error) {
-	result, rpcErr := RawRequest(context.Background(), "getblockchaininfo", []json.RawMessage{})
+	return getBlockChainInfo(context.Background())
+}
+
+func getBlockChainInfo(ctx context.Context) (*ZcashdRpcReplyGetblockchaininfo, error) {
+	result, rpcErr := RawRequest(ctx, "getblockchaininfo", []json.RawMessage{})
 	if rpcErr != nil {
 		return nil, rpcErr
 	}
@@ -452,11 +465,48 @@ func stopIngestor() {
 	}
 }
 
+// bestBlockHashRetryDelay returns the wait before retrying getbestblockhash
+// after the given number of consecutive failures: 1s, 2s, 4s, ... capped at 30s.
+func bestBlockHashRetryDelay(failures int) time.Duration {
+	const maxDelay = 30 * time.Second
+	if failures < 1 {
+		failures = 1
+	}
+	if failures > 6 {
+		return maxDelay
+	}
+	delay := time.Second << (failures - 1)
+	if delay > maxDelay {
+		return maxDelay
+	}
+	return delay
+}
+
+// bestBlockHashErrorAfter is how long getbestblockhash can keep failing
+// before the retry log line is raised from Warn to Error.
+const bestBlockHashErrorAfter = 5 * time.Minute
+
+// bestBlockHashLogLevel returns the level for a retry log line, given how
+// long getbestblockhash has been failing.
+func bestBlockHashLogLevel(failingFor time.Duration) logrus.Level {
+	if failingFor >= bestBlockHashErrorAfter {
+		return logrus.ErrorLevel
+	}
+	return logrus.WarnLevel
+}
+
+var bestBlockHashLastSuccess = promauto.NewGauge(prometheus.GaugeOpts{
+	Name: "lightwalletd_getbestblockhash_last_success_timestamp_seconds",
+	Help: "Unix time of the last successful getbestblockhash call to the backend.",
+})
+
 // BlockIngestor runs as a goroutine and polls zcashd for new blocks, adding them
 // to the cache. The repetition count, rep, is nonzero only for unit-testing.
 func BlockIngestor(c *BlockCache, rep int) {
 	lastLog := Time.Now()
 	lastHeightLogged := 0
+	bestBlockHashFailures := 0
+	var firstBestBlockHashFailure time.Time
 
 	// Start listening for new blocks
 	for i := 0; rep == 0 || i < rep; i++ {
@@ -469,9 +519,26 @@ func BlockIngestor(c *BlockCache, rep int) {
 
 		result, err := RawRequest(context.Background(), "getbestblockhash", []json.RawMessage{})
 		if err != nil {
+			// Retry transient backend errors (e.g. HTTP 429 "Too many connections").
+			if bestBlockHashFailures == 0 {
+				firstBestBlockHashFailure = Time.Now()
+			}
+			bestBlockHashFailures++
+			delay := bestBlockHashRetryDelay(bestBlockHashFailures)
+			failingFor := Time.Now().Sub(firstBestBlockHashFailure)
 			Log.WithFields(logrus.Fields{
-				"error": err,
-			}).Fatal("error " + NodeName + " getbestblockhash rpc")
+				"error":       err,
+				"failures":    bestBlockHashFailures,
+				"failing_for": failingFor.String(),
+				"retry_in":    delay.String(),
+			}).Log(bestBlockHashLogLevel(failingFor), "error "+NodeName+" getbestblockhash rpc, will retry")
+			Time.Sleep(delay)
+			continue
+		}
+		bestBlockHashLastSuccess.Set(float64(Time.Now().Unix()))
+		if bestBlockHashFailures > 0 {
+			Log.Info(NodeName+" getbestblockhash rpc recovered after ", bestBlockHashFailures, " failures")
+			bestBlockHashFailures = 0
 		}
 		var hashHex string
 		err = json.Unmarshal(result, &hashHex)
@@ -553,6 +620,27 @@ func GetBlock(ctx context.Context, cache *BlockCache, height int) (*walletrpc.Co
 	return block, nil
 }
 
+// CanonicalPoolTypes drops repeats and collapses unknown values to one (GHSA-8vh8-6jg3-8f5v).
+func CanonicalPoolTypes(poolTypes []walletrpc.PoolType) []walletrpc.PoolType {
+	seen := make(map[walletrpc.PoolType]bool, len(walletrpc.PoolType_name))
+	sawUnknown := false
+	r := make([]walletrpc.PoolType, 0, len(walletrpc.PoolType_name)+1)
+	for _, p := range poolTypes {
+		if _, known := walletrpc.PoolType_name[int32(p)]; !known {
+			if !sawUnknown {
+				sawUnknown = true
+				r = append(r, p)
+			}
+			continue
+		}
+		if !seen[p] {
+			seen[p] = true
+			r = append(r, p)
+		}
+	}
+	return r
+}
+
 // FilterTxPool returns a new transaction that is a subset of the argument tx
 // (which is not modified), with only those parts that are requested by the
 // pool type argument. Returns nil if the tx ends up with no components.
@@ -616,6 +704,7 @@ func filterBlockPool(vtx []*walletrpc.CompactTx, poolTypes []walletrpc.PoolType)
 // the unbuffered `blockOut` send after the consumer (the gRPC handler) returns,
 // leaking one goroutine per cancelled stream.
 func GetBlockRange(ctx context.Context, cache *BlockCache, blockOut chan<- *walletrpc.CompactBlock, errOut chan<- error, span *walletrpc.BlockRange) {
+	span.PoolTypes = CanonicalPoolTypes(span.PoolTypes)
 	if slices.Contains(span.PoolTypes, walletrpc.PoolType_POOL_TYPE_INVALID) {
 		select {
 		case errOut <- fmt.Errorf("GetBlockRange: invalid pool type requested"):
