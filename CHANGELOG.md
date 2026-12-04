@@ -6,6 +6,24 @@ and this library adheres to Rust's notion of
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 The most recent changes are listed first.
 
+## [Unreleased]
+
+### Added
+
+- Lightwalletd parses ZIP 248 v7 transactions in the `zip248-pre765` layout
+  with the local-network version group ID `0xFFFFFFF7`. It decodes the
+  transparent, coinbase, Sapling, Orchard and Ironwood bundles, including the
+  post-quantum (PQ) inputs and outputs at the end of the transparent bundle
+  (Common PR #774), and skips bundle types it does not know. A v7 coinbase
+  transaction's block height comes from its coinbase bundle.
+
+- Compact transactions carry the PQ inputs and outputs of the transparent
+  bundle in `pqVin` and `pqVout`. `pqVout[k].index` is the output's outpoint
+  index `n + j`, where `n` is the legacy output count of the transparent
+  bundle. `GetBlockRange` and `GetMempoolTx` return them when `poolTypes`
+  names `PQ_TRANSPARENT`, and `GetBlock` always returns them. Part of
+  `lightwallet-protocol` v0.7.0-pq.0, which `GetLightdInfo` now reports.
+
 ## [0.6.3] - 2026-11-24
 
 ### Added

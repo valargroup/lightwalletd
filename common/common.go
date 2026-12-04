@@ -48,7 +48,7 @@ var (
 // in lockstep with the lightwallet-protocol subtree under
 // lightwallet-protocol/ - and only once the server actually serves everything
 // the named version specifies.
-const LightwalletProtocolVersion = "v0.6.0"
+const LightwalletProtocolVersion = "v0.7.0-pq.0"
 
 type Options struct {
 	GRPCBindAddr             string `json:"grpc_bind_address,omitempty"`
@@ -664,8 +664,13 @@ func FilterTxPool(tx *walletrpc.CompactTx, poolTypes []walletrpc.PoolType) *wall
 	if slices.Contains(poolTypes, walletrpc.PoolType_IRONWOOD) {
 		r.IronwoodActions = tx.IronwoodActions
 	}
+	if slices.Contains(poolTypes, walletrpc.PoolType_PQ_TRANSPARENT) {
+		r.PqVin, r.PqVout = tx.PqVin, tx.PqVout
+	}
 	if len(r.Vin) > 0 ||
 		len(r.Vout) > 0 ||
+		len(r.PqVin) > 0 ||
+		len(r.PqVout) > 0 ||
 		len(r.Spends) > 0 ||
 		len(r.Outputs) > 0 ||
 		len(r.Actions) > 0 ||

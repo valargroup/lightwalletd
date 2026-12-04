@@ -292,6 +292,8 @@ func pruneCompactBlockToNullifiers(cBlock *walletrpc.CompactBlock) {
 		tx.Outputs = nil
 		tx.Vin = nil
 		tx.Vout = nil
+		tx.PqVin = nil
+		tx.PqVout = nil
 	}
 	cBlock.ChainMetadata.SaplingCommitmentTreeSize = 0
 	cBlock.ChainMetadata.OrchardCommitmentTreeSize = 0
@@ -369,11 +371,11 @@ func (s *lwdStreamer) GetBlockRangeNullifiers(span *walletrpc.BlockRange, resp w
 		return status.Error(codes.InvalidArgument,
 			"GetBlockRangeNullifiers: must specify start and end heights")
 	}
-	// Remove requests for transparent elements (use GetBlockRange to get those);
-	// this function returns only nullifiers.
+	// Remove requests for transparent and PQ transparent elements (use
+	// GetBlockRange to get those); this function returns only nullifiers.
 	filtered := make([]walletrpc.PoolType, 0)
 	for _, poolType := range span.PoolTypes {
-		if poolType != walletrpc.PoolType_TRANSPARENT {
+		if poolType != walletrpc.PoolType_TRANSPARENT && poolType != walletrpc.PoolType_PQ_TRANSPARENT {
 			filtered = append(filtered, poolType)
 		}
 	}

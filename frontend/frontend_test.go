@@ -1099,6 +1099,8 @@ func TestPruneCompactBlockToNullifiers(t *testing.T) {
 				Outputs: []*walletrpc.CompactSaplingOutput{{Cmu: []byte{5}}},
 				Vin:     []*walletrpc.CompactTxIn{{PrevoutTxid: []byte{6}}},
 				Vout:    []*walletrpc.TxOut{{Value: 7}},
+				PqVin:   []*walletrpc.CompactTxIn{{PrevoutTxid: []byte{8}}},
+				PqVout:  []*walletrpc.CompactPqTxOut{{Value: 9}},
 			},
 		},
 		ChainMetadata: &walletrpc.ChainMetadata{
@@ -1115,8 +1117,9 @@ func TestPruneCompactBlockToNullifiers(t *testing.T) {
 	if len(tx.IronwoodActions) != 1 || len(tx.IronwoodActions[0].Cmx) != 0 || !bytes.Equal(tx.IronwoodActions[0].Nullifier, []byte{3}) {
 		t.Fatalf("ironwood action not pruned to nullifier only: %+v", tx.IronwoodActions[0])
 	}
-	if len(tx.Outputs) != 0 || len(tx.Vin) != 0 || len(tx.Vout) != 0 {
-		t.Fatalf("non-nullifier components not nil: outputs=%d vin=%d vout=%d", len(tx.Outputs), len(tx.Vin), len(tx.Vout))
+	if len(tx.Outputs) != 0 || len(tx.Vin) != 0 || len(tx.Vout) != 0 || len(tx.PqVin) != 0 || len(tx.PqVout) != 0 {
+		t.Fatalf("non-nullifier components not nil: outputs=%d vin=%d vout=%d pqVin=%d pqVout=%d",
+			len(tx.Outputs), len(tx.Vin), len(tx.Vout), len(tx.PqVin), len(tx.PqVout))
 	}
 	if cb.ChainMetadata.SaplingCommitmentTreeSize != 0 ||
 		cb.ChainMetadata.OrchardCommitmentTreeSize != 0 ||
