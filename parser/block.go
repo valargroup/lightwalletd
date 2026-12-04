@@ -122,7 +122,7 @@ func (b *Block) ToCompact() *walletrpc.CompactBlock {
 	// Compact representations of all transactions are now included.
 	compactBlock.Vtx = make([]*walletrpc.CompactTx, len(b.vtx))
 	for idx, tx := range b.vtx {
-		compactBlock.Vtx[idx] = tx.ToCompact(idx)
+		compactBlock.Vtx[idx] = tx.ToCompact(idx, idx == 0)
 	}
 	return compactBlock
 }

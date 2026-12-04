@@ -1001,7 +1001,7 @@ func fetchMempoolTx(ctx context.Context, cachedMap map[string]*walletrpc.Compact
 			common.Log.WithField("txid", txidstr).Warn("GetMempoolTx: skipping transaction: ", err)
 			continue
 		}
-		newmempoolMap[txidstr] = tx.ToCompact( /* height */ 0)
+		newmempoolMap[txidstr] = tx.ToCompact(0, false)
 	}
 	return newmempoolList, newmempoolMap, nil
 }

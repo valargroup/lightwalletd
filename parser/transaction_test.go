@@ -225,7 +225,7 @@ func TestZip229V6TransactionParserKeepsIronwoodBundle(t *testing.T) {
 	if len(tx.ironwoodActions) != 1 {
 		t.Fatal("NActionsIronwood miscompare")
 	}
-	compact := tx.ToCompact(0)
+	compact := tx.ToCompact(0, false)
 	if len(compact.Actions) != 1 {
 		t.Fatal("compact orchard action count miscompare")
 	}

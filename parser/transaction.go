@@ -406,11 +406,13 @@ func (tx *Transaction) IronwoodActionsCount() int {
 	return len(tx.ironwoodActions)
 }
 
-// ToCompact converts the given (full) transaction to compact format.
-func (tx *Transaction) ToCompact(index int) *walletrpc.CompactTx {
-	// we don't need to store the vin (transparent inputs) of a coinbase tx
+// ToCompact converts the given (full) transaction to compact format. index is
+// the transaction's position in its block; a mempool transaction has index 0.
+// coinbase says whether the transaction is a coinbase transaction, whose
+// transparent inputs the compact form omits.
+func (tx *Transaction) ToCompact(index int, coinbase bool) *walletrpc.CompactTx {
 	var vinLen int
-	if index > 0 {
+	if !coinbase {
 		vinLen = len(tx.transparentInputs)
 	}
 	ctx := &walletrpc.CompactTx{

@@ -1248,13 +1248,54 @@ func TestSendTransactionOversized(t *testing.T) {
 type testmempooltx struct {
 	walletrpc.CompactTxStreamer_GetMempoolTxServer
 	sent int
+	txs  []*walletrpc.CompactTx
 }
 
 func (t *testmempooltx) Context() context.Context { return context.Background() }
 
 func (t *testmempooltx) Send(tx *walletrpc.CompactTx) error {
 	t.sent++
+	t.txs = append(t.txs, tx)
 	return nil
+}
+
+// A mempool transaction is never a coinbase transaction, so its compact form
+// keeps its transparent inputs, although its compact index is 0.
+func TestGetMempoolTxKeepsTransparentInputs(t *testing.T) {
+	testT = t
+	defer resetGlobals()
+	lwd, _ := testsetup()
+
+	// ZIP 243 test vector 2 spends two transparent inputs and has Sapling
+	// spends and outputs.
+	txid := "6732cf8d67aac5b82a2a0f0217a7d4aa245b2adb0b97fd2d923dfc674415e221"
+	common.RawRequest = func(_ context.Context, method string, params []json.RawMessage) (json.RawMessage, error) {
+		switch method {
+		case "getrawmempool":
+			return json.Marshal([]string{txid})
+		case "getrawtransaction":
+			return json.Marshal(hex.EncodeToString(rawTxData[1]))
+		}
+		testT.Fatal("unexpected method", method)
+		return nil, nil
+	}
+	resp := &testmempooltx{}
+	req := &walletrpc.GetMempoolTxRequest{
+		PoolTypes: []walletrpc.PoolType{walletrpc.PoolType_TRANSPARENT, walletrpc.PoolType_SAPLING},
+	}
+	if err := lwd.GetMempoolTx(req, resp); err != nil {
+		t.Fatal(err)
+	}
+	if len(resp.txs) != 1 {
+		t.Fatalf("expected one transaction, got %d", len(resp.txs))
+	}
+	ctx := resp.txs[0]
+	if len(ctx.Vin) != 2 {
+		t.Fatalf("expected two transparent inputs, got %d", len(ctx.Vin))
+	}
+	if len(ctx.Spends)+len(ctx.Outputs) == 0 {
+		t.Fatal("expected Sapling spends or outputs")
+	}
 }
 
 // An oversized exclude list must be rejected before the server allocates,
