@@ -102,17 +102,20 @@ func NewDarksideStreamer(cache *common.BlockCache) (walletrpc.DarksideStreamerSe
 var taddrRegexp = regexp.MustCompile(`\At[a-zA-Z0-9]{34}\z`)
 
 // checkAddress returns addr in the form to send to the node: a t-address
-// unchanged, or a post-quantum (PQ) address in lowercase. Package pqaddress
-// defines the PQ address encoding. A PQ address must be valid on the served
-// chain. checkAddress returns InvalidArgument for an invalid address, and
-// Unimplemented for a valid PQ address when the node does not support PQ
-// addresses.
+// unchanged, or the canonical string of a post-quantum (PQ) address, which
+// is lowercase and has no metadata items. Package pqaddress defines PQ
+// addresses. Strings that name the same PQ key therefore become one string,
+// so callers that skip repeated addresses count each key once. A PQ address
+// must be valid on the served chain. checkAddress returns InvalidArgument for
+// an invalid address, and Unimplemented for a valid PQ address when the node
+// does not support PQ addresses.
 func checkAddress(addr string) (string, error) {
 	if taddrRegexp.MatchString(addr) {
 		return addr, nil
 	}
 	hrp, supported := common.PQSupport()
-	if _, err := pqaddress.Parse(addr, hrp); err != nil {
+	lock, err := pqaddress.Parse(addr, hrp)
+	if err != nil {
 		var wrong *pqaddress.WrongNetworkError
 		if errors.As(err, &wrong) {
 			return "", status.Errorf(codes.InvalidArgument, "checkAddress: %q: %s", addr, err)
@@ -124,7 +127,7 @@ func checkAddress(addr string) (string, error) {
 		return "", status.Errorf(codes.Unimplemented,
 			"checkAddress: %q: the node does not support PQ addresses", addr)
 	}
-	return strings.ToLower(addr), nil
+	return pqaddress.Encode(hrp, lock), nil
 }
 
 // GetLatestBlock returns the height and hash of the best chain, according to zcashd.
