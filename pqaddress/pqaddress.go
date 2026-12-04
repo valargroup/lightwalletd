@@ -2,18 +2,20 @@
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or https://www.opensource.org/licenses/mit-license.php .
 
-// Package pqaddress encodes and decodes standalone post-quantum (PQ)
-// transparent addresses.
+// Package pqaddress decodes and encodes post-quantum (PQ) addresses.
 //
-// This encoding is provisional. It matches Zakura's
-// zakura_chain::transparent::PqAddress and ztreamer's parse_pq_bech32m
-// (zcashlabs/ztreamer#402). A PQ address is a Bech32m string (BIP 350). Its
-// human-readable part (HRP) names the network: "tpq" (Mainnet), "tpqtest"
-// (Testnet and other test networks) or "tpqregtest" (Regtest). Its data part
-// is the format as one 5-bit word, the scheme as one 5-bit word, and the
-// 32-byte commitment regrouped into 52 5-bit words with 4 zero padding bits.
-// The 6-character checksum follows, so the string has 60 characters after
-// the separator "1".
+// A PQ address is a ZIP 316 Revision 2 Unified Address whose only data item
+// is one PQ receiver: typecode 0x04 (provisional), whose 32 bytes are the
+// commitment of a format 0, scheme 1 (Bonsai) output. Its human-readable part
+// (HRP) names the network: "tu" (Mainnet), "tutest" (Testnet and other test
+// networks) or "turegtest" (Regtest). Address Expiry items (0xE0, 0xE1) are
+// accepted and ignored, because an expired address can still hold coins. Any
+// other MUST-understand item (0xE2 to 0xFC) makes the string invalid, and
+// other metadata items are ignored, as ZIP 316 requires.
+//
+// Several strings can name one lock. Encode returns the canonical one:
+// lowercase and without metadata items. This matches the lookup rule of
+// Zakura's address RPCs; see the plan "Using UA R2 Address" (pqt-ua).
 package pqaddress
 
 import (
@@ -24,19 +26,25 @@ import (
 
 // The human-readable parts of PQ addresses.
 const (
-	HRPMainnet = "tpq"
-	HRPTestnet = "tpqtest"
-	HRPRegtest = "tpqregtest"
+	HRPMainnet = "tu"
+	HRPTestnet = "tutest"
+	HRPRegtest = "turegtest"
 )
 
 const (
-	charset        = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
-	bech32mConst   = 0x2bc830a3
-	checksumLen    = 6
-	maxLen         = 90 // BIP 350 limit
+	// MaxLen is the longest string Decode accepts. It is checked before any
+	// decoding, because ZIP 316 allows encodings of several MiB.
+	MaxLen = 256
+
+	pqTypecode     = 0x04
 	commitmentLen  = 32
-	commitmentWord = 52 // ceil(32 * 8 / 5)
-	dataLen        = 2 + commitmentWord + checksumLen
+	paddingLen     = 16
+	metadataMin    = 0xC0
+	metadataMax    = 0xFC
+	mustUnderstand = 0xE0
+	expiryHeight   = 0xE0
+	expiryTime     = 0xE1
+	maxCompactSize = 0x02000000
 )
 
 // Lock is what a PQ output is locked to: a parameter set (format, scheme) and
@@ -47,14 +55,17 @@ type Lock struct {
 	Commitment [commitmentLen]byte
 }
 
-// Defined reports whether (Format, Scheme) names a parameter set. Format 0
-// defines only scheme 1 (Bonsai).
+// Defined reports whether (Format, Scheme) names a parameter set with a PQ
+// address. Typecode 0x04 is format 0, scheme 1 (Bonsai).
 func (l Lock) Defined() bool {
 	return l.Format == 0 && l.Scheme == 1
 }
 
 // ErrInvalid is the error for a string that is not a valid PQ address.
+// Decode wraps it with the reason.
 var ErrInvalid = errors.New("not a valid PQ address")
+
+func invalid(reason string) error { return fmt.Errorf("%w: %s", ErrInvalid, reason) }
 
 // WrongNetworkError is the error for a valid PQ address of another network.
 type WrongNetworkError struct {
@@ -79,65 +90,112 @@ func HRPForChain(chain string) string {
 }
 
 // Decode parses s as a PQ address for any network. It returns the address's
-// lowercase human-readable part and its lock. The string must be all
-// lowercase or all uppercase. Any other string, including one with a plain
-// Bech32 checksum, non-zero padding bits or an undefined (format, scheme)
-// pair, gets ErrInvalid.
+// lowercase human-readable part and its lock. Any other string, including a
+// valid Unified Address with another item, gets an error that wraps
+// ErrInvalid.
 func Decode(s string) (string, Lock, error) {
-	if len(s) > maxLen {
-		return "", Lock{}, ErrInvalid
+	if len(s) > MaxLen {
+		return "", Lock{}, invalid("too long")
 	}
-	for i := 0; i < len(s); i++ {
-		if s[i] >= 0x80 {
-			return "", Lock{}, ErrInvalid
-		}
+	hrp, raw, err := bech32mDecode(s)
+	if err != nil {
+		return "", Lock{}, err
 	}
-	lower := strings.ToLower(s)
-	if lower != s && strings.ToUpper(s) != s {
-		return "", Lock{}, ErrInvalid // mixed case
-	}
-	sep := strings.LastIndexByte(lower, '1')
-	if sep < 0 {
-		return "", Lock{}, ErrInvalid
-	}
-	hrp, data := lower[:sep], lower[sep+1:]
 	if hrp != HRPMainnet && hrp != HRPTestnet && hrp != HRPRegtest {
-		return "", Lock{}, ErrInvalid
+		return "", Lock{}, invalid("not a tu address")
 	}
-	if len(data) != dataLen {
-		return "", Lock{}, ErrInvalid
+	if !f4LenOK(len(raw)) {
+		return "", Lock{}, invalid("bad length")
 	}
-	words := make([]byte, dataLen)
-	for i := 0; i < dataLen; i++ {
-		w := strings.IndexByte(charset, data[i])
-		if w < 0 {
-			return "", Lock{}, ErrInvalid
-		}
-		words[i] = byte(w)
+	raw = f4JumbleInv(raw)
+	items, pad := raw[:len(raw)-paddingLen], raw[len(raw)-paddingLen:]
+	if string(pad) != string(hrpPadding(hrp)) {
+		return "", Lock{}, invalid("bad padding")
 	}
-	if polymod(append(hrpExpand(hrp), words...)) != bech32mConst {
-		return "", Lock{}, ErrInvalid
+	commitment, err := parseItems(items)
+	if err != nil {
+		return "", Lock{}, err
 	}
-	lock := Lock{Format: words[0], Scheme: words[1]}
-	if !lock.Defined() {
-		return "", Lock{}, ErrInvalid
-	}
-	// Regroup 52 5-bit words into 32 bytes; the 4 leftover bits must be zero.
-	var acc, bits uint32
-	n := 0
-	for _, w := range words[2 : 2+commitmentWord] {
-		acc = acc<<5 | uint32(w)
-		bits += 5
-		if bits >= 8 {
-			bits -= 8
-			lock.Commitment[n] = byte(acc >> bits)
-			n++
-		}
-	}
-	if acc&(1<<bits-1) != 0 {
-		return "", Lock{}, ErrInvalid
-	}
+	lock := Lock{Format: 0, Scheme: 1}
+	copy(lock.Commitment[:], commitment)
 	return hrp, lock, nil
+}
+
+// parseItems applies the lookup rule to the raw items of a Unified Address
+// and returns the PQ receiver's commitment.
+func parseItems(b []byte) ([]byte, error) {
+	var commitment []byte
+	data := 0
+	prev := int64(-1)
+	for len(b) > 0 {
+		tc, n := readCompactSize(b)
+		if n == 0 {
+			return nil, invalid("bad typecode")
+		}
+		b = b[n:]
+		l, n := readCompactSize(b)
+		if n == 0 || l > uint64(len(b)-n) {
+			return nil, invalid("bad item length")
+		}
+		value := b[n : n+int(l)]
+		b = b[n+int(l):]
+		if int64(tc) <= prev {
+			return nil, invalid("items out of order or repeated")
+		}
+		prev = int64(tc)
+		switch {
+		case tc == expiryHeight && l == 4, tc == expiryTime && l == 8:
+			// Address Expiry does not affect a lookup.
+		case tc == expiryHeight, tc == expiryTime:
+			return nil, invalid("bad expiry item")
+		case tc >= mustUnderstand && tc <= metadataMax:
+			return nil, invalid("unknown MUST-understand item")
+		case tc >= metadataMin && tc <= metadataMax:
+			// An unknown SHOULD-understand item is ignored.
+		default:
+			data++
+			if tc != pqTypecode || l != commitmentLen {
+				return nil, invalid("not a single PQ receiver")
+			}
+			commitment = value
+		}
+	}
+	if data != 1 {
+		return nil, invalid("not a single PQ receiver")
+	}
+	return commitment, nil
+}
+
+// readCompactSize reads a minimally encoded CompactSize no greater than
+// 0x02000000 from the start of b. It returns the number of bytes read, or 0
+// if b does not start with one.
+func readCompactSize(b []byte) (uint64, int) {
+	if len(b) == 0 {
+		return 0, 0
+	}
+	var n int
+	var min uint64
+	switch b[0] {
+	case 0xfd:
+		n, min = 3, 0xfd
+	case 0xfe:
+		n, min = 5, 0x10000
+	case 0xff:
+		n, min = 9, 0x100000000
+	default:
+		return uint64(b[0]), 1
+	}
+	if len(b) < n {
+		return 0, 0
+	}
+	var v uint64
+	for i := n - 1; i >= 1; i-- {
+		v = v<<8 | uint64(b[i])
+	}
+	if v < min || v > maxCompactSize {
+		return 0, 0
+	}
+	return v, n
 }
 
 // Parse decodes s as a PQ address for the network whose human-readable part
@@ -153,13 +211,88 @@ func Parse(s, hrp string) (Lock, error) {
 	return lock, nil
 }
 
-// Encode returns the lowercase PQ address of lock under the human-readable
-// part hrp.
+// Encode returns the canonical PQ address of lock under the human-readable
+// part hrp: lowercase, without metadata items. It panics if lock is not
+// Defined.
 func Encode(hrp string, lock Lock) string {
-	words := make([]byte, 0, dataLen)
-	words = append(words, lock.Format, lock.Scheme)
+	if !lock.Defined() {
+		panic("pqaddress: no PQ address for this format and scheme")
+	}
+	raw := append([]byte{pqTypecode, commitmentLen}, lock.Commitment[:]...)
+	return encodeUA(hrp, raw)
+}
+
+// encodeUA returns the Unified Address string of the raw items under hrp.
+func encodeUA(hrp string, items []byte) string {
+	padded := append(append([]byte(nil), items...), hrpPadding(hrp)...)
+	return bech32mEncode(hrp, f4Jumble(padded))
+}
+
+// hrpPadding returns hrp padded with zero bytes to 16 bytes.
+func hrpPadding(hrp string) []byte {
+	p := make([]byte, paddingLen)
+	copy(p, hrp)
+	return p
+}
+
+// Bech32m (BIP 350), without BIP 173's 90-character limit, as ZIP 316 uses it.
+
+const (
+	charset      = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
+	bech32mConst = 0x2bc830a3
+	checksumLen  = 6
+)
+
+// bech32mDecode returns the lowercase HRP and the data bytes of s. The string
+// must be all lowercase or all uppercase, and the padding bits of the data
+// must be fewer than 5 and zero.
+func bech32mDecode(s string) (string, []byte, error) {
+	for i := 0; i < len(s); i++ {
+		if s[i] < 33 || s[i] > 126 {
+			return "", nil, invalid("bad character")
+		}
+	}
+	lower := strings.ToLower(s)
+	if lower != s && strings.ToUpper(s) != s {
+		return "", nil, invalid("mixed case")
+	}
+	sep := strings.LastIndexByte(lower, '1')
+	if sep < 1 || len(lower)-sep-1 < checksumLen {
+		return "", nil, invalid("no separator")
+	}
+	hrp, data := lower[:sep], lower[sep+1:]
+	words := make([]byte, len(data))
+	for i := range data {
+		w := strings.IndexByte(charset, data[i])
+		if w < 0 {
+			return "", nil, invalid("bad character")
+		}
+		words[i] = byte(w)
+	}
+	if polymod(append(hrpExpand(hrp), words...)) != bech32mConst {
+		return "", nil, invalid("bad checksum")
+	}
+	var out []byte
 	var acc, bits uint32
-	for _, b := range lock.Commitment {
+	for _, w := range words[:len(words)-checksumLen] {
+		acc = acc<<5 | uint32(w)
+		bits += 5
+		if bits >= 8 {
+			bits -= 8
+			out = append(out, byte(acc>>bits))
+		}
+	}
+	if bits >= 5 || acc&(1<<bits-1) != 0 {
+		return "", nil, invalid("bad padding bits")
+	}
+	return hrp, out, nil
+}
+
+// bech32mEncode returns the lowercase Bech32m string of data under hrp.
+func bech32mEncode(hrp string, data []byte) string {
+	var words []byte
+	var acc, bits uint32
+	for _, b := range data {
 		acc = acc<<8 | uint32(b)
 		bits += 8
 		for bits >= 5 {

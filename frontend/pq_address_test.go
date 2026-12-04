@@ -20,12 +20,14 @@ import (
 	"google.golang.org/grpc/status"
 )
 
-// The shared vectors of Zakura and ztreamer: format 0, scheme 1, commitment
-// 0x20..=0x3f, under each network's human-readable part.
+// The canonical PQ addresses of format 0, scheme 1, commitment 0x20..=0x3f,
+// under each network's human-readable part. pqAddrRegtestExpiry names the same
+// key as pqAddrRegtest with an Address Expiry Height item (height 16).
 const (
-	pqAddrMainnet = "tpq1qpyqsjygeyy5nzw2pf9g4jctfw9ucrzv3nxs6nvdec8yark0pa8clsffmksu"
-	pqAddrTestnet = "tpqtest1qpyqsjygeyy5nzw2pf9g4jctfw9ucrzv3nxs6nvdec8yark0pa8clssdm66m"
-	pqAddrRegtest = "tpqregtest1qpyqsjygeyy5nzw2pf9g4jctfw9ucrzv3nxs6nvdec8yark0pa8clspp39ym"
+	pqAddrMainnet       = "tu1rmgfhfqetv90cw9z2tamqlsz5rlxtjgk5a4fjfj6v8gtz266zxcx24ns7ljlcxsklas92ltmkrq2d8e0tgch8z"
+	pqAddrTestnet       = "tutest1z835f6746qqwjqvtmw3jddp7zht3sun56p4vgsrhpuskxr3xnj8fu4ckfhn3a40k7ajwvpywcsgyst7flk80ga"
+	pqAddrRegtest       = "turegtest10s35x08cpd5ljq449xyrln8xzfdamax0rf4ru06jjpd006t5wahs08gg8z6ddve9lu9zkneqxc9l5un57wezsy"
+	pqAddrRegtestExpiry = "turegtest17l00nrky2c0j48gkk6td42c4zy77xg3lemsmyl4c2v2jmqvyvqr5uxnzhnwdn9rjwecmh46lu903n4f3vk69q0wglqxwa8va"
 )
 
 func vectorCommitment() []byte {
@@ -61,15 +63,15 @@ func TestCheckAddressAcceptsVectorsOnTheirChain(t *testing.T) {
 func TestCheckAddressRejectsInvalidPQAddresses(t *testing.T) {
 	defer resetGlobals()
 	common.SetPQSupport(pqaddress.HRPMainnet, true)
-	data := strings.TrimPrefix(pqAddrMainnet, "tpq1")
+	data := strings.TrimPrefix(pqAddrMainnet, "tu1")
 	cases := map[string]string{
 		"wrong network testnet": pqAddrTestnet,
 		"wrong network regtest": pqAddrRegtest,
-		"mixed case":            "tpq1" + strings.ToUpper(data[:1]) + data[1:],
-		"old 61-char layout":    "tpq1qqqjqgfzyvjz2f389q5j52ev95hz7vp3xgengdfkxuurjw3m8s7nu0c56lcwg",
+		"mixed case":            "tu1" + strings.ToUpper(data[:1]) + data[1:],
+		"old tpq string":        "tpq1qpyqsjygeyy5nzw2pf9g4jctfw9ucrzv3nxs6nvdec8yark0pa8clsffmksu",
 		"bad checksum":          pqAddrMainnet[:len(pqAddrMainnet)-1] + "q",
-		"one character short":   "tpq1" + data[1:],
-		"unknown HRP":           "tpqmain1" + data,
+		"one character short":   "tu1" + data[1:],
+		"unknown HRP":           "tumain1" + data,
 		"space after":           pqAddrMainnet + " ",
 		"two addresses":         pqAddrMainnet + pqAddrMainnet,
 	}

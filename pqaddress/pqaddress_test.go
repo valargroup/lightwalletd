@@ -5,159 +5,213 @@
 package pqaddress
 
 import (
+	"bytes"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
+	"os"
 	"strings"
 	"testing"
+
+	xblake2b "golang.org/x/crypto/blake2b"
 )
 
-// The shared vectors of Zakura and ztreamer: format 0, scheme 1, commitment
-// 0x20..=0x3f.
-const (
-	vectorMainnet = "tpq1qpyqsjygeyy5nzw2pf9g4jctfw9ucrzv3nxs6nvdec8yark0pa8clsffmksu"
-	vectorTestnet = "tpqtest1qpyqsjygeyy5nzw2pf9g4jctfw9ucrzv3nxs6nvdec8yark0pa8clssdm66m"
-	vectorRegtest = "tpqregtest1qpyqsjygeyy5nzw2pf9g4jctfw9ucrzv3nxs6nvdec8yark0pa8clspp39ym"
-)
-
-func vectorLock() Lock {
-	lock := Lock{Format: 0, Scheme: 1}
-	for i := range lock.Commitment {
-		lock.Commitment[i] = byte(0x20 + i)
+// BLAKE2b with an all-zero personalization is plain RFC 7693 BLAKE2b.
+func TestBlake2bMatchesXCrypto(t *testing.T) {
+	var zero [16]byte
+	for _, msgLen := range []int{0, 1, 63, 127, 128, 129, 255, 256, 257, 1000} {
+		msg := make([]byte, msgLen)
+		for i := range msg {
+			msg[i] = byte(i * 7)
+		}
+		for outLen := 1; outLen <= 64; outLen++ {
+			h, err := xblake2b.New(outLen, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			h.Write(msg)
+			if got, want := blake2b(outLen, &zero, msg), h.Sum(nil); !bytes.Equal(got, want) {
+				t.Fatalf("blake2b(%d, %d bytes) = %x, want %x", outLen, msgLen, got, want)
+			}
+		}
 	}
-	return lock
 }
 
-// encodeWords encodes arbitrary 5-bit words with the checksum constant c, so
-// that tests can build strings that Encode never produces.
-func encodeWords(hrp string, words []byte, c uint32) string {
-	chk := polymod(append(append(hrpExpand(hrp), words...), make([]byte, checksumLen)...)) ^ c
+// The upstream F4Jumble vectors exercise the personalizations, including
+// G's block counter past 255.
+func TestF4JumbleVectors(t *testing.T) {
+	raw, err := os.ReadFile("testdata/f4jumble_vectors.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var file struct {
+		Vectors []struct{ Normal, Jumbled string }
+	}
+	if err := json.Unmarshal(raw, &file); err != nil {
+		t.Fatal(err)
+	}
+	if len(file.Vectors) == 0 {
+		t.Fatal("no vectors")
+	}
+	for _, v := range file.Vectors {
+		normal, _ := hex.DecodeString(v.Normal)
+		jumbled, _ := hex.DecodeString(v.Jumbled)
+		if got := f4Jumble(normal); !bytes.Equal(got, jumbled) {
+			t.Errorf("f4Jumble(%d bytes) mismatch", len(normal))
+		}
+		if got := f4JumbleInv(jumbled); !bytes.Equal(got, normal) {
+			t.Errorf("f4JumbleInv(%d bytes) mismatch", len(normal))
+		}
+	}
+}
+
+func vectorLock() Lock {
+	l := Lock{Format: 0, Scheme: 1}
+	for i := range l.Commitment {
+		l.Commitment[i] = byte(0x20 + i)
+	}
+	return l
+}
+
+func pqItem(c []byte) []byte { return append([]byte{0x04, byte(len(c))}, c...) }
+
+func TestEncodeDecodeRoundTrip(t *testing.T) {
+	lock := vectorLock()
+	for _, tc := range []struct {
+		hrp string
+		len int
+	}{{HRPMainnet, 89}, {HRPTestnet, 93}, {HRPRegtest, 96}} {
+		s := Encode(tc.hrp, lock)
+		if len(s) != tc.len || !strings.HasPrefix(s, tc.hrp+"1") {
+			t.Errorf("Encode(%q) = %q (%d chars), want %d chars", tc.hrp, s, len(s), tc.len)
+		}
+		for _, in := range []string{s, strings.ToUpper(s)} {
+			hrp, got, err := Decode(in)
+			if err != nil || hrp != tc.hrp || got != lock {
+				t.Errorf("Decode(%q) = %q, %v, %v", in, hrp, got, err)
+			}
+		}
+		if _, err := Parse(s, tc.hrp); err != nil {
+			t.Errorf("Parse(%q, %q): %v", s, tc.hrp, err)
+		}
+	}
+	var wrong *WrongNetworkError
+	if _, err := Parse(Encode(HRPTestnet, lock), HRPMainnet); !errors.As(err, &wrong) {
+		t.Errorf("wrong network: %v", err)
+	}
+}
+
+// Expiry and unknown SHOULD-understand items are accepted, and the lock is
+// the same as for the canonical string.
+func TestDecodeIgnoresAllowedMetadata(t *testing.T) {
+	lock := vectorLock()
+	c := lock.Commitment[:]
+	for name, items := range map[string][]byte{
+		"expiry height":          append(pqItem(c), 0xE0, 4, 1, 2, 3, 4),
+		"expiry time":            append(pqItem(c), 0xE1, 8, 1, 2, 3, 4, 5, 6, 7, 8),
+		"both expiries":          append(append(pqItem(c), 0xE0, 4, 1, 2, 3, 4), 0xE1, 8, 1, 2, 3, 4, 5, 6, 7, 8),
+		"SHOULD-understand item": append(pqItem(c), 0xC3, 2, 9, 9),
+		"SHOULD then expiry":     append(append(pqItem(c), 0xD0, 0), 0xE0, 4, 1, 2, 3, 4),
+	} {
+		s := encodeUA(HRPMainnet, items)
+		hrp, got, err := Decode(s)
+		if err != nil || hrp != HRPMainnet || got != lock {
+			t.Errorf("%s: Decode = %q, %v, %v", name, hrp, got, err)
+		}
+		if Encode(hrp, got) == s {
+			t.Errorf("%s: canonical string kept the metadata", name)
+		}
+	}
+}
+
+func TestDecodeRejects(t *testing.T) {
+	lock := vectorLock()
+	c := lock.Commitment[:]
+	good := Encode(HRPMainnet, vectorLock())
+	data := strings.TrimPrefix(good, "tu1")
+	p2pkh := append([]byte{0x00, 20}, make([]byte, 20)...)
+	orchard := append([]byte{0x03, 43}, make([]byte, 43)...)
+
+	// A plain Bech32 checksum: re-encode the same data with constant 1.
+	words := make([]byte, 0, len(data))
+	for i := 0; i < len(data)-checksumLen; i++ {
+		words = append(words, byte(strings.IndexByte(charset, data[i])))
+	}
+	chk := polymod(append(append(hrpExpand("tu"), words...), make([]byte, checksumLen)...)) ^ 1
+	var bech32 strings.Builder
+	bech32.WriteString("tu1")
+	for _, w := range words {
+		bech32.WriteByte(charset[w])
+	}
+	for i := 0; i < checksumLen; i++ {
+		bech32.WriteByte(charset[(chk>>(5*(checksumLen-1-i)))&31])
+	}
+
+	// A 56-byte payload ends in 2 padding bits; set one.
+	withExpiry := encodeUA(HRPMainnet, append(pqItem(c), 0xE0, 4, 1, 2, 3, 4))
+	nonZeroPad := flipPaddingBit(t, withExpiry)
+
+	cases := map[string]string{
+		"mixed case":                  "tu1" + strings.ToUpper(data[:1]) + data[1:],
+		"bad checksum":                good[:len(good)-1] + string(charset[(strings.IndexByte(charset, good[len(good)-1])+1)%32]),
+		"plain Bech32 checksum":       bech32.String(),
+		"non-zero padding bits":       nonZeroPad,
+		"leading space":               " " + good,
+		"trailing space":              good + " ",
+		"over the length cap":         encodeUA(HRPMainnet, append(pqItem(c), append([]byte{0xC3, 200}, make([]byte, 200)...)...)),
+		"old tpq string":              "tpq1qpyqsjygeyy5nzw2pf9g4jctfw9ucrzv3nxs6nvdec8yark0pa8clsffmksu",
+		"zu prefix":                   encodeUA("zu", pqItem(c)),
+		"Revision 0 u prefix":         encodeUA("u", pqItem(c)),
+		"wrong HRP in padding":        bech32mEncode("tu", f4Jumble(append(pqItem(c), hrpPadding("zu")...))),
+		"PQ plus P2PKH":               encodeUA(HRPMainnet, append(append([]byte(nil), p2pkh...), pqItem(c)...)),
+		"Orchard plus PQ":             encodeUA(HRPMainnet, append(pqItem(c), orchard...)),
+		"PQ plus an unknown receiver": encodeUA(HRPMainnet, append(pqItem(c), 0x05, 2, 1, 2)),
+		"unknown receiver only":       encodeUA(HRPMainnet, append([]byte{0x05, 32}, c...)),
+		"P2PKH only":                  encodeUA(HRPMainnet, p2pkh),
+		"two PQ receivers":            encodeUA(HRPMainnet, append(pqItem(c), pqItem(c)...)),
+		"items out of order":          encodeUA(HRPMainnet, append([]byte{0xE0, 4, 1, 2, 3, 4}, pqItem(c)...)),
+		"duplicate expiry":            encodeUA(HRPMainnet, append(pqItem(c), 0xE0, 4, 1, 2, 3, 4, 0xE0, 4, 1, 2, 3, 4)),
+		"short expiry height":         encodeUA(HRPMainnet, append(pqItem(c), 0xE0, 3, 1, 2, 3)),
+		"long expiry time":            encodeUA(HRPMainnet, append(pqItem(c), 0xE1, 9, 1, 2, 3, 4, 5, 6, 7, 8, 9)),
+		"unknown MUST-understand":     encodeUA(HRPMainnet, append(pqItem(c), 0xE2, 0)),
+		"MUST-understand 0xFC":        encodeUA(HRPMainnet, append(pqItem(c), 0xFC, 1, 0)),
+		"metadata only":               encodeUA(HRPMainnet, append([]byte{0xC3, 30}, make([]byte, 30)...)),
+		"31-byte commitment":          encodeUA(HRPMainnet, pqItem(c[:31])),
+		"33-byte commitment":          encodeUA(HRPMainnet, pqItem(append(append([]byte(nil), c...), 0))),
+		"non-minimal typecode":        encodeUA(HRPMainnet, append([]byte{0xfd, 0x04, 0x00, 32}, c...)),
+		"non-minimal length":          encodeUA(HRPMainnet, append([]byte{0x04, 0xfd, 32, 0}, c...)),
+		"truncated item":              encodeUA(HRPMainnet, append(pqItem(c), 0xC3, 9, 1)),
+		"too short for F4Jumble":      bech32mEncode("tu", make([]byte, 37)),
+	}
+	for name, s := range cases {
+		if _, _, err := Decode(s); !errors.Is(err, ErrInvalid) {
+			t.Errorf("%s: Decode(%q) = %v, want ErrInvalid", name, s, err)
+		}
+	}
+}
+
+// flipPaddingBit returns s with the lowest data bit before the checksum set,
+// and the checksum recomputed. That bit is padding when the payload length is
+// not a multiple of 5 bytes.
+func flipPaddingBit(t *testing.T, s string) string {
+	sep := strings.LastIndexByte(s, '1')
+	hrp, data := s[:sep], s[sep+1:]
+	words := make([]byte, 0, len(data))
+	for i := 0; i < len(data)-checksumLen; i++ {
+		words = append(words, byte(strings.IndexByte(charset, data[i])))
+	}
+	if words[len(words)-1]&1 != 0 {
+		t.Fatal("padding bit already set")
+	}
+	words[len(words)-1] |= 1
+	chk := polymod(append(append(hrpExpand(hrp), words...), make([]byte, checksumLen)...)) ^ bech32mConst
 	var sb strings.Builder
 	sb.WriteString(hrp + "1")
 	for _, w := range words {
 		sb.WriteByte(charset[w])
 	}
 	for i := 0; i < checksumLen; i++ {
-		sb.WriteByte(charset[byte(chk>>(5*(checksumLen-1-i)))&31])
+		sb.WriteByte(charset[(chk>>(5*(checksumLen-1-i)))&31])
 	}
 	return sb.String()
-}
-
-// vectorWords returns the data words of the vector, without the checksum.
-func vectorWords() []byte {
-	data := strings.TrimPrefix(Encode(HRPMainnet, vectorLock()), HRPMainnet+"1")
-	words := make([]byte, 0, len(data))
-	for i := 0; i < len(data)-checksumLen; i++ {
-		words = append(words, byte(strings.IndexByte(charset, data[i])))
-	}
-	return words
-}
-
-func TestVectors(t *testing.T) {
-	for _, tc := range []struct{ chain, hrp, addr string }{
-		{"main", HRPMainnet, vectorMainnet},
-		{"test", HRPTestnet, vectorTestnet},
-		{"regtest", HRPRegtest, vectorRegtest},
-	} {
-		if got := HRPForChain(tc.chain); got != tc.hrp {
-			t.Errorf("HRPForChain(%q) = %q, want %q", tc.chain, got, tc.hrp)
-		}
-		lock, err := Parse(tc.addr, tc.hrp)
-		if err != nil {
-			t.Fatalf("Parse(%q) failed: %v", tc.addr, err)
-		}
-		if lock != vectorLock() {
-			t.Errorf("Parse(%q) = %+v, want %+v", tc.addr, lock, vectorLock())
-		}
-		if got := Encode(tc.hrp, lock); got != tc.addr {
-			t.Errorf("Encode = %q, want %q", got, tc.addr)
-		}
-		if len(tc.addr)-len(tc.hrp)-1 != 60 {
-			t.Errorf("%q does not have 60 characters after the separator", tc.addr)
-		}
-		// An all-uppercase address decodes to the same lock.
-		if upper, err := Parse(strings.ToUpper(tc.addr), tc.hrp); err != nil || upper != lock {
-			t.Errorf("uppercase %q: %+v, %v", tc.addr, upper, err)
-		}
-	}
-}
-
-func TestWrongNetwork(t *testing.T) {
-	for _, tc := range []struct{ addr, hrp string }{
-		{vectorTestnet, HRPMainnet},
-		{vectorTestnet, HRPRegtest},
-		{vectorRegtest, HRPTestnet},
-		{vectorMainnet, HRPRegtest},
-	} {
-		_, err := Parse(tc.addr, tc.hrp)
-		var wrong *WrongNetworkError
-		if !errors.As(err, &wrong) || wrong.Want != tc.hrp {
-			t.Errorf("Parse(%q, %q) = %v, want a WrongNetworkError", tc.addr, tc.hrp, err)
-		}
-	}
-}
-
-func TestInvalid(t *testing.T) {
-	words := vectorWords()
-	data := strings.TrimPrefix(vectorMainnet, "tpq1")
-	withWords := func(f func([]byte) []byte) []byte {
-		return f(append([]byte(nil), words...))
-	}
-	cases := map[string]string{
-		"mixed case":         "tpq1" + strings.ToUpper(data[:1]) + data[1:],
-		"mixed case HRP":     "Tpq1" + data,
-		"old 61-char layout": "tpq1qqqjqgfzyvjz2f389q5j52ev95hz7vp3xgengdfkxuurjw3m8s7nu0c56lcwg",
-		"bad checksum":       vectorMainnet[:len(vectorMainnet)-1] + "q",
-		"Bech32 checksum":    encodeWords(HRPMainnet, words, 1),
-		"non-zero padding": encodeWords(HRPMainnet, withWords(func(w []byte) []byte {
-			w[len(w)-1] |= 1
-			return w
-		}), bech32mConst),
-		"undefined (0, 2)": encodeWords(HRPMainnet, withWords(func(w []byte) []byte {
-			w[1] = 2
-			return w
-		}), bech32mConst),
-		"undefined (1, 1)": encodeWords(HRPMainnet, withWords(func(w []byte) []byte {
-			w[0] = 1
-			return w
-		}), bech32mConst),
-		"undefined (0, 0)": encodeWords(HRPMainnet, withWords(func(w []byte) []byte {
-			w[1] = 0
-			return w
-		}), bech32mConst),
-		"one word short": encodeWords(HRPMainnet, words[:len(words)-1], bech32mConst),
-		"one word long":  encodeWords(HRPMainnet, append(append([]byte(nil), words...), 0), bech32mConst),
-		"unknown HRP":    encodeWords("tpqfoo", words, bech32mConst),
-		"over 90 chars":  "tpq1" + strings.Repeat("q", 90),
-		"no separator":   "tpq" + data,
-		"no data":        "tpq1",
-		"b not Bech32":   "tpq1b" + data[1:],
-		"space after":    vectorMainnet + " ",
-		"non-ASCII":      "tpq1" + data[:10] + "K" + data[11:],
-		"t-address":      "t1234567890123456789012345678901234",
-		"empty":          "",
-	}
-	for name, addr := range cases {
-		if _, _, err := Decode(addr); err != ErrInvalid {
-			t.Errorf("%s: Decode(%q) = %v, want ErrInvalid", name, addr, err)
-		}
-		if _, err := Parse(addr, HRPMainnet); err != ErrInvalid {
-			t.Errorf("%s: Parse(%q) = %v, want ErrInvalid", name, addr, err)
-		}
-	}
-}
-
-func TestRoundTrip(t *testing.T) {
-	lock := Lock{Format: 0, Scheme: 1}
-	for i := range lock.Commitment {
-		lock.Commitment[i] = byte(i*7 + 3)
-	}
-	for _, hrp := range []string{HRPMainnet, HRPTestnet, HRPRegtest} {
-		addr := Encode(hrp, lock)
-		if !strings.HasPrefix(addr, hrp+"1qp") {
-			t.Errorf("Encode(%q) = %q, want prefix %q", hrp, addr, hrp+"1qp")
-		}
-		got, decoded, err := Decode(addr)
-		if err != nil || got != hrp || decoded != lock {
-			t.Errorf("Decode(%q) = %q, %+v, %v", addr, got, decoded, err)
-		}
-	}
 }
