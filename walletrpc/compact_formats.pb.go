@@ -196,8 +196,8 @@ func (x *CompactBlock) GetChainMetadata() *ChainMetadata {
 // is relevant to it (either pays to it or spends from it) via shielded elements. Additionally,
 // it can optionally include the minimum necessary data to detect payments to transparent addresses
 // related to your wallet.
-// It can also optionally include the inputs and outputs of the transaction's
-// post-quantum (PQ) transparent bundle.
+// It can also optionally include the post-quantum (PQ) inputs and outputs of
+// the transaction's transparent bundle.
 type CompactTx struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// The index of the transaction within the block.
@@ -240,8 +240,8 @@ type CompactTx struct {
 	// the number of outputs of the transparent bundle. PQ transparent outputs
 	// never appear here; see `pqVout`.
 	Vout []*TxOut `protobuf:"bytes,8,rep,name=vout,proto3" json:"vout,omitempty"`
-	// The inputs of the transaction's post-quantum (PQ) transparent bundle, in
-	// bundle order. Each one spends a PQ transparent output.
+	// The post-quantum (PQ) inputs of the transaction's transparent bundle, in
+	// list order. Each one spends a PQ transparent output.
 	//
 	// A PQ input appears only here, never in `vin`, and a legacy transparent
 	// input appears only in `vin`. A coinbase transaction has no PQ inputs.
@@ -249,7 +249,7 @@ type CompactTx struct {
 	// Present only when the request selects `PoolType.PQ_TRANSPARENT`, and in
 	// the result of `GetBlock`.
 	PqVin []*CompactTxIn `protobuf:"bytes,10,rep,name=pqVin,proto3" json:"pqVin,omitempty"`
-	// The outputs of the transaction's PQ transparent bundle, in bundle order.
+	// The PQ outputs of the transaction's transparent bundle, in list order.
 	// A coinbase transaction may have PQ outputs.
 	//
 	// Present only when the request selects `PoolType.PQ_TRANSPARENT`, and in
@@ -484,12 +484,12 @@ func (x *TxOut) GetScriptPubKey() []byte {
 	return nil
 }
 
-// A post-quantum (PQ) transparent output, from the PQ transparent bundle of a
-// v7 transaction.
+// A post-quantum (PQ) transparent output, from the PQ output list of a v7
+// transaction's transparent bundle.
 //
 // A PQ output is not a script. It is a value, an output format, a signature
 // scheme within that format, and a commitment to the script that a spend must
-// reveal and satisfy. PQ value is transparent value: the PQ bundle has no
+// reveal and satisfy. PQ value is transparent value: PQ coins have no
 // separate chain value pool.
 type CompactPqTxOut struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
@@ -505,12 +505,11 @@ type CompactPqTxOut struct {
 	// bytes in format 0.
 	Commitment []byte `protobuf:"bytes,4,opt,name=commitment,proto3" json:"commitment,omitempty"`
 	// The output's index in its transaction's outpoint space. PQ output `j`
-	// (counting from zero, in bundle order) has index `n + j`, where `n` is the
-	// number of outputs of the transaction's transparent bundle, or zero if the
-	// transaction has no transparent bundle. A spend names this output as
-	// (`txid`, `index`). The server computes the index, so a client does not
-	// need the transparent output count, and the index stays correct when the
-	// server prunes `vout`.
+	// (counting from zero, in list order) has index `n + j`, where `n` is the
+	// number of legacy outputs of the transaction's transparent bundle. A
+	// spend names this output as (`txid`, `index`). The server computes the
+	// index, so a client does not need the transparent output count, and the
+	// index stays correct when the server prunes `vout`.
 	Index         uint32 `protobuf:"varint,5,opt,name=index,proto3" json:"index,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
