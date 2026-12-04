@@ -1298,6 +1298,64 @@ func TestGetMempoolTxKeepsTransparentInputs(t *testing.T) {
 	}
 }
 
+// The mempool serves a v7 transaction whose transparent bundle has legacy and
+// PQ inputs and outputs. Its compact form holds only the legacy ones: PQ inputs
+// never go to vin.
+func TestGetMempoolTxV7PQTransaction(t *testing.T) {
+	testT = t
+	defer resetGlobals()
+	lwd, _ := testsetup()
+
+	raw, err := os.ReadFile("../testdata/tx_v7.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var vectors struct {
+		PQ []struct {
+			Name string
+			Txid string
+			Tx   string
+		}
+	}
+	if err := json.Unmarshal(raw, &vectors); err != nil {
+		t.Fatal(err)
+	}
+	var mixedTxid, mixedTx string
+	for _, v := range vectors.PQ {
+		if v.Name == "mixed" {
+			mixedTxid, mixedTx = v.Txid, v.Tx
+		}
+	}
+	if mixedTx == "" {
+		t.Fatal("tx_v7.json has no mixed PQ vector")
+	}
+	common.RawRequest = func(_ context.Context, method string, params []json.RawMessage) (json.RawMessage, error) {
+		switch method {
+		case "getrawmempool":
+			return json.Marshal([]string{mixedTxid})
+		case "getrawtransaction":
+			return json.Marshal(mixedTx)
+		}
+		testT.Fatal("unexpected method", method)
+		return nil, nil
+	}
+	resp := &testmempooltx{}
+	req := &walletrpc.GetMempoolTxRequest{PoolTypes: []walletrpc.PoolType{walletrpc.PoolType_TRANSPARENT}}
+	if err := lwd.GetMempoolTx(req, resp); err != nil {
+		t.Fatal(err)
+	}
+	if len(resp.txs) != 1 {
+		t.Fatalf("expected one transaction, got %d", len(resp.txs))
+	}
+	ctx := resp.txs[0]
+	if len(ctx.Vin) != 1 || !bytes.Equal(ctx.Vin[0].PrevoutTxid, bytes.Repeat([]byte{0x01}, 32)) {
+		t.Fatalf("vin %v", ctx.Vin)
+	}
+	if len(ctx.Vout) != 2 {
+		t.Fatalf("vout %v", ctx.Vout)
+	}
+}
+
 // An oversized exclude list must be rejected before the server allocates,
 // hex-encodes and sorts it -- work that used to happen while holding the
 // method mutex, stalling other callers (GHSA-4hp3-3494-3f2m). A list at the

@@ -32,6 +32,14 @@ type rawTransaction struct {
 	//bindingSigSapling   []byte
 	orchardActions  []action
 	ironwoodActions []action
+	// The post-quantum (PQ) inputs and outputs of the v7 transparent bundle.
+	// A PQ input has no script here: its scriptSig is authorizing data.
+	// Compact transactions omit both.
+	pqInputs  []txIn
+	pqOutputs []pqTxOut
+	// Whether a v7 transaction has a coinbase bundle, and its block height.
+	hasCoinbaseBundle bool
+	coinbaseHeight    uint32
 }
 
 // Txin format as described in https://en.bitcoin.it/wiki/Transaction
@@ -807,7 +815,7 @@ func (tx *Transaction) ParseFromSlice(data []byte) ([]byte, error) {
 	}
 
 	if tx.fOverwintered &&
-		!(tx.isOverwinterV3() || tx.isSaplingV4() || tx.isZip225V5() || tx.isZip229V6()) {
+		!(tx.isOverwinterV3() || tx.isSaplingV4() || tx.isZip225V5() || tx.isZip229V6() || tx.isZip248V7()) {
 		return nil, errors.New("unknown transaction format")
 	}
 	// parse the main part of the transaction
@@ -815,6 +823,8 @@ func (tx *Transaction) ParseFromSlice(data []byte) ([]byte, error) {
 		s, err = tx.parseV5([]byte(s))
 	} else if tx.isZip229V6() {
 		s, err = tx.parseV6([]byte(s))
+	} else if tx.isZip248V7() {
+		s, err = tx.parseV7([]byte(s))
 	} else {
 		s, err = tx.parsePreV5([]byte(s))
 	}
