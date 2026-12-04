@@ -27,14 +27,18 @@ The most recent changes are listed first.
 - The transparent address methods accept post-quantum (PQ) addresses as well as
   t-addresses: `GetTaddressTxids`, `GetTaddressTransactions`,
   `GetTaddressBalance`, `GetTaddressBalanceStream`, `GetAddressUtxos` and
-  `GetAddressUtxosStream`. The encoding matches Zakura and ztreamer
-  (zcashlabs/ztreamer#402) and is provisional. A PQ address is a Bech32m
-  string with 60 characters after the separator. Its human-readable part must
-  be the served chain's: `tpq` (Mainnet), `tpqregtest` (Regtest) or `tpqtest`
-  (other test networks). Lightwalletd checks the checksum, the case, the
-  `(format, scheme)` pair and the padding. It rejects an invalid or
-  wrong-network address with `InvalidArgument`, and sends a valid one to the
-  node in lowercase.
+  `GetAddressUtxosStream`. A PQ address is a ZIP 316 Revision 2 Unified
+  Address whose only data item is one PQ receiver (typecode 0x04,
+  provisional). Its human-readable part must be the served chain's: `tu`
+  (Mainnet), `turegtest` (Regtest) or `tutest` (other test networks).
+  Address Expiry items are accepted and ignored, and any other
+  MUST-understand item makes the address invalid. Lightwalletd rejects a
+  string over 256 characters before decoding it, and rejects an invalid,
+  wrong-network or other Unified Address with `InvalidArgument`. It sends a
+  valid PQ address to the node as its canonical string, lowercase and without
+  metadata items, so two strings that name one key are sent once. Package
+  `pqaddress` carries its own BLAKE2b, because F4Jumble needs a
+  personalization that `golang.org/x/crypto/blake2b` lacks.
 
 - `GetLightdInfo` reports `pqTransparentSupport`. Lightwalletd probes the node
   with `getaddressbalance` and a zero-commitment PQ address at startup and
