@@ -97,13 +97,26 @@ func NewDarksideStreamer(cache *common.BlockCache) (walletrpc.DarksideStreamerSe
 }
 
 // Compiled once, since a request can check up to 10,000 addresses.
-var taddrRegexp = regexp.MustCompile(`\At[a-zA-Z0-9]{34}\z`)
+var (
+	// A t-address is "t" followed by 34 alphanumeric characters.
+	taddrRegexp = regexp.MustCompile(`\At[a-zA-Z0-9]{34}\z`)
 
-// Test to make sure Address is a single t address, return a gRPC error
-func checkTaddress(taddr string) error {
-	if !taddrRegexp.MatchString(taddr) {
+	// A post-quantum (PQ) transparent address is a lowercase Bech32m string.
+	// Its human-readable part is "tpq" (Mainnet), "tpqtest" (Testnet) or
+	// "tpqregtest" (Regtest). The separator "1" follows it. The data part
+	// encodes a 34-byte key (format, scheme and commitment) in 55 characters
+	// and has a 6-character checksum. This encoding is provisional. The
+	// pattern checks only the form; the node decodes the address and checks
+	// its checksum.
+	pqAddrRegexp = regexp.MustCompile(`\Atpq(test|regtest)?1[qpzry9x8gf2tvdw0s3jn54khce6mua7l]{61}\z`)
+)
+
+// checkAddress returns a gRPC InvalidArgument error unless addr is a single
+// t-address or PQ address.
+func checkAddress(addr string) error {
+	if !taddrRegexp.MatchString(addr) && !pqAddrRegexp.MatchString(addr) {
 		return status.Errorf(codes.InvalidArgument,
-			"checkTaddress: transparent address %s contains invalid characters", taddr)
+			"checkAddress: %q is not a t-address or a PQ address", addr)
 	}
 	return nil
 }
@@ -144,7 +157,7 @@ const maxTaddrTxBlockSpan = 10_000_000
 // have the given transparent address (taddr) as either an input or output.
 func (s *lwdStreamer) GetTaddressTransactions(addressBlockFilter *walletrpc.TransparentAddressBlockFilter, resp walletrpc.CompactTxStreamer_GetTaddressTransactionsServer) error {
 	common.Log.Debugf("gRPC GetTaddressTransactions(%+v)\n", addressBlockFilter)
-	if err := checkTaddress(addressBlockFilter.Address); err != nil {
+	if err := checkAddress(addressBlockFilter.Address); err != nil {
 		// This returns a gRPC-compatible error.
 		return err
 	}
@@ -708,7 +721,7 @@ func getTaddressBalanceZcashdRpc(ctx context.Context, addressList []string) (*wa
 		if _, dup := seen[addr]; dup {
 			continue
 		}
-		if err := checkTaddress(addr); err != nil {
+		if err := checkAddress(addr); err != nil {
 			return nil, err
 		}
 		seen[addr] = struct{}{}
@@ -779,7 +792,7 @@ func (s *lwdStreamer) GetTaddressBalanceStream(addresses walletrpc.CompactTxStre
 		}
 		// Validate and bound each address as it arrives, rather than
 		// accumulating unbounded, unvalidated input (GHSA-x4m7-3gpp-xc36).
-		if err := checkTaddress(addr.Address); err != nil {
+		if err := checkAddress(addr.Address); err != nil {
 			return err
 		}
 		if len(addressList) >= maxTaddrsPerRequest {
@@ -1091,7 +1104,7 @@ func getAddressUtxos(ctx context.Context, arg *walletrpc.GetAddressUtxosArg, f f
 		if _, dup := seen[a]; dup {
 			continue
 		}
-		if err := checkTaddress(a); err != nil {
+		if err := checkAddress(a); err != nil {
 			return err
 		}
 		seen[a] = struct{}{}

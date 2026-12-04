@@ -24,6 +24,15 @@ The most recent changes are listed first.
   names `PQ_TRANSPARENT`, and `GetBlock` always returns them. Part of
   `lightwallet-protocol` v0.7.0-pq.0, which `GetLightdInfo` now reports.
 
+- The transparent address methods accept post-quantum (PQ) addresses as well as
+  t-addresses: `GetTaddressTxids`, `GetTaddressTransactions`,
+  `GetTaddressBalance`, `GetTaddressBalanceStream`, `GetAddressUtxos` and
+  `GetAddressUtxosStream`. Lightwalletd forwards them to the node, which
+  decodes them. A PQ address is a lowercase Bech32m string with the
+  human-readable part `tpq`, `tpqtest` or `tpqregtest` and 61 characters after
+  the separator. This encoding is provisional. A UTXO reply for a PQ coin has an
+  empty `script`, and its `index` is the outpoint index `n + j`.
+
 ## [0.6.3] - 2026-11-24
 
 ### Added

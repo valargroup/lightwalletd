@@ -730,7 +730,7 @@ func TestGetTaddressTransactions(t *testing.T) {
 		if err == nil {
 			t.Fatal("GetTaddressTransactions should have failed on bad address, case", i)
 		}
-		if !strings.Contains(err.Error(), "invalid characters") {
+		if !strings.Contains(err.Error(), "is not a t-address or a PQ address") {
 			t.Fatal("GetTaddressTransactions incorrect error on bad address, case", i)
 		}
 	}
