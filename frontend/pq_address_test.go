@@ -86,10 +86,33 @@ func TestCheckAddressRejectsInvalidPQAddresses(t *testing.T) {
 			t.Errorf("addressTests[%d]: checkAddress(%q) accepted an invalid address", i, addr)
 		}
 	}
-	// A wrong-network address is InvalidArgument even without PQ support.
-	common.SetPQSupport(pqaddress.HRPMainnet, false)
-	if _, err := checkAddress(pqAddrTestnet); status.Code(err) != codes.InvalidArgument {
-		t.Errorf("wrong network without support: %v, want InvalidArgument", err)
+	// A wrong-network address, or a valid Unified Address that is not a PQ
+	// address, is InvalidArgument even without PQ support.
+	for _, supported := range []bool{true, false} {
+		common.SetPQSupport(pqaddress.HRPMainnet, supported)
+		for name, addr := range map[string]string{
+			"wrong network": pqAddrTestnet,
+			"Revision 0 UA": revision0UA,
+		} {
+			if _, err := checkAddress(addr); status.Code(err) != codes.InvalidArgument {
+				t.Errorf("%s, support %v: %v, want InvalidArgument", name, supported, err)
+			}
+		}
+	}
+}
+
+// revision0UA is a valid Revision 0 Unified Address with an Orchard and a PQ
+// receiver, from Common's PQ vectors. It is not a PQ address.
+const revision0UA = "u16ashwgec6whvt45fhmwnwq8jazvjd8d3253wz0e4p8kd7f62fat5uam27c7f4quth6nqhwpdpyvckxayavv8yt9cffp7vv728py9efv254m0erlvu79rmx35dl9vx6fsdptf45afxvxlx834uwrjuwgg37nl0z"
+
+// An address with metadata items becomes the canonical string.
+func TestCheckAddressCanonicalizes(t *testing.T) {
+	defer resetGlobals()
+	common.SetPQSupport(pqaddress.HRPRegtest, true)
+	for _, addr := range []string{pqAddrRegtestExpiry, strings.ToUpper(pqAddrRegtestExpiry)} {
+		if got, err := checkAddress(addr); err != nil || got != pqAddrRegtest {
+			t.Errorf("checkAddress(%q) = %q, %v, want %q", addr, got, err, pqAddrRegtest)
+		}
 	}
 }
 
@@ -169,9 +192,10 @@ func TestGetAddressUtxosPQCoin(t *testing.T) {
 		]`), nil
 	}
 
-	// The uppercase form is the same address, so it is sent once, in lowercase.
+	// The uppercase form and the form with an expiry item name the same key,
+	// so it is sent once, as the canonical string.
 	arg := &walletrpc.GetAddressUtxosArg{
-		Addresses: []string{taddr, pqAddrRegtest, strings.ToUpper(pqAddrRegtest)},
+		Addresses: []string{taddr, pqAddrRegtestExpiry, pqAddrRegtest, strings.ToUpper(pqAddrRegtest)},
 	}
 	reply, err := lwd.GetAddressUtxos(context.Background(), arg)
 	if err != nil {
