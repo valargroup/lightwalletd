@@ -102,13 +102,17 @@ type CompactTxStreamerClient interface {
 	// Submit the given transaction to the Zcash network
 	SendTransaction(ctx context.Context, in *RawTransaction, opts ...grpc.CallOption) (*SendResponse, error)
 	// Return RawTransactions that match the given transparent address filter.
+	// The address may be a PQ address; see `Address`.
 	//
 	// Note: This function is misnamed, it returns complete `RawTransaction` values, not TxIds.
 	// NOTE: this method is deprecated, please use GetTaddressTransactions instead.
 	GetTaddressTxids(ctx context.Context, in *TransparentAddressBlockFilter, opts ...grpc.CallOption) (grpc.ServerStreamingClient[RawTransaction], error)
 	// Return the transactions corresponding to the given t-address within the given block range.
 	// Mempool transactions are not included in the results.
+	// The address may be a PQ address; see `Address`.
 	GetTaddressTransactions(ctx context.Context, in *TransparentAddressBlockFilter, opts ...grpc.CallOption) (grpc.ServerStreamingClient[RawTransaction], error)
+	// Return the total balance of the given addresses, which may include PQ
+	// addresses; see `Address`.
 	GetTaddressBalance(ctx context.Context, in *AddressList, opts ...grpc.CallOption) (*Balance, error)
 	GetTaddressBalanceStream(ctx context.Context, opts ...grpc.CallOption) (grpc.ClientStreamingClient[Address, Balance], error)
 	// Returns a stream of the compact transaction representation for transactions
@@ -136,6 +140,8 @@ type CompactTxStreamerClient interface {
 	// Returns a stream of information about roots of subtrees of the note commitment tree
 	// for the specified shielded protocol (Sapling, Orchard, or Ironwood).
 	GetSubtreeRoots(ctx context.Context, in *GetSubtreeRootsArg, opts ...grpc.CallOption) (grpc.ServerStreamingClient[SubtreeRoot], error)
+	// Return the unspent outputs of the given addresses, which may include
+	// PQ addresses; see `Address` and `GetAddressUtxosReply`.
 	GetAddressUtxos(ctx context.Context, in *GetAddressUtxosArg, opts ...grpc.CallOption) (*GetAddressUtxosReplyList, error)
 	GetAddressUtxosStream(ctx context.Context, in *GetAddressUtxosArg, opts ...grpc.CallOption) (grpc.ServerStreamingClient[GetAddressUtxosReply], error)
 	// Return information about this lightwalletd instance and the blockchain
@@ -501,13 +507,17 @@ type CompactTxStreamerServer interface {
 	// Submit the given transaction to the Zcash network
 	SendTransaction(context.Context, *RawTransaction) (*SendResponse, error)
 	// Return RawTransactions that match the given transparent address filter.
+	// The address may be a PQ address; see `Address`.
 	//
 	// Note: This function is misnamed, it returns complete `RawTransaction` values, not TxIds.
 	// NOTE: this method is deprecated, please use GetTaddressTransactions instead.
 	GetTaddressTxids(*TransparentAddressBlockFilter, grpc.ServerStreamingServer[RawTransaction]) error
 	// Return the transactions corresponding to the given t-address within the given block range.
 	// Mempool transactions are not included in the results.
+	// The address may be a PQ address; see `Address`.
 	GetTaddressTransactions(*TransparentAddressBlockFilter, grpc.ServerStreamingServer[RawTransaction]) error
+	// Return the total balance of the given addresses, which may include PQ
+	// addresses; see `Address`.
 	GetTaddressBalance(context.Context, *AddressList) (*Balance, error)
 	GetTaddressBalanceStream(grpc.ClientStreamingServer[Address, Balance]) error
 	// Returns a stream of the compact transaction representation for transactions
@@ -535,6 +545,8 @@ type CompactTxStreamerServer interface {
 	// Returns a stream of information about roots of subtrees of the note commitment tree
 	// for the specified shielded protocol (Sapling, Orchard, or Ironwood).
 	GetSubtreeRoots(*GetSubtreeRootsArg, grpc.ServerStreamingServer[SubtreeRoot]) error
+	// Return the unspent outputs of the given addresses, which may include
+	// PQ addresses; see `Address` and `GetAddressUtxosReply`.
 	GetAddressUtxos(context.Context, *GetAddressUtxosArg) (*GetAddressUtxosReplyList, error)
 	GetAddressUtxosStream(*GetAddressUtxosArg, grpc.ServerStreamingServer[GetAddressUtxosReply]) error
 	// Return information about this lightwalletd instance and the blockchain

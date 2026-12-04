@@ -732,7 +732,7 @@ func (x *LightdInfo) GetLightwalletProtocolVersion() string {
 // Implementations MAY consider it an error if any pool types are specified.
 type TransparentAddressBlockFilter struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
-	Address       string                 `protobuf:"bytes,1,opt,name=address,proto3" json:"address,omitempty"` // t-address
+	Address       string                 `protobuf:"bytes,1,opt,name=address,proto3" json:"address,omitempty"` // t-address, or a PQ address (see `Address`)
 	Range         *BlockRange            `protobuf:"bytes,2,opt,name=range,proto3" json:"range,omitempty"`     // start, end heights only
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -940,9 +940,28 @@ func (x *StandardFee) GetEstimatorVersion() uint32 {
 	return 0
 }
 
+// Address strings.
+//
+// The address fields of `Address`, `AddressList`,
+// `TransparentAddressBlockFilter`, `GetAddressUtxosArg` and
+// `GetAddressUtxosReply` hold transparent addresses (t-addresses). On a
+// server that reports `LightdInfo.lightwalletProtocolVersion` v0.7.0-pq.0 or
+// later, each of these strings may instead be a post-quantum (PQ) transparent
+// address. The methods that take them (`GetTaddressTxids`,
+// `GetTaddressTransactions`, `GetTaddressBalance`, `GetTaddressBalanceStream`,
+// `GetAddressUtxos` and `GetAddressUtxosStream`) then also look up the coins
+// of PQ addresses. A PQ address is a lowercase Bech32m string with the
+// human-readable part `tpq` (Mainnet), `tpqtest` (Testnet) or `tpqregtest`
+// (Regtest). This encoding is provisional and may change.
+//
+// lightwalletd before v0.7.0-pq.0 rejects a PQ address with
+// `InvalidArgument`, because its address check accepts only t-addresses. A
+// wallet that sends a PQ address to such a server therefore gets an error,
+// not an empty result. Other servers may behave differently, so clients MUST
+// check `lightwalletProtocolVersion` before they send a PQ address.
 type Address struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
-	Address       string                 `protobuf:"bytes,1,opt,name=address,proto3" json:"address,omitempty"`
+	Address       string                 `protobuf:"bytes,1,opt,name=address,proto3" json:"address,omitempty"` // t-address or PQ address
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -986,7 +1005,7 @@ func (x *Address) GetAddress() string {
 
 type AddressList struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
-	Addresses     []string               `protobuf:"bytes,1,rep,name=addresses,proto3" json:"addresses,omitempty"`
+	Addresses     []string               `protobuf:"bytes,1,rep,name=addresses,proto3" json:"addresses,omitempty"` // t-addresses or PQ addresses
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1352,7 +1371,7 @@ func (x *SubtreeRoot) GetCompletingBlockHeight() uint64 {
 // request that picks up from where the previous left off.
 type GetAddressUtxosArg struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
-	Addresses     []string               `protobuf:"bytes,1,rep,name=addresses,proto3" json:"addresses,omitempty"`
+	Addresses     []string               `protobuf:"bytes,1,rep,name=addresses,proto3" json:"addresses,omitempty"` // t-addresses or PQ addresses (see `Address`)
 	StartHeight   uint64                 `protobuf:"varint,2,opt,name=startHeight,proto3" json:"startHeight,omitempty"`
 	MaxEntries    uint32                 `protobuf:"varint,3,opt,name=maxEntries,proto3" json:"maxEntries,omitempty"` // zero means unlimited
 	unknownFields protoimpl.UnknownFields
@@ -1410,12 +1429,17 @@ func (x *GetAddressUtxosArg) GetMaxEntries() uint32 {
 	return 0
 }
 
+// A transparent or PQ coin. For a PQ coin, `address` is the PQ address,
+// `script` is empty because PQ outputs have no script, and `index` is the
+// output's index `n + j` in its transaction's outpoint space, where `n` is
+// the transaction's transparent output count and `j` the output's position
+// in its PQ bundle.
 type GetAddressUtxosReply struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Address       string                 `protobuf:"bytes,6,opt,name=address,proto3" json:"address,omitempty"`
 	Txid          []byte                 `protobuf:"bytes,1,opt,name=txid,proto3" json:"txid,omitempty"`
-	Index         int32                  `protobuf:"varint,2,opt,name=index,proto3" json:"index,omitempty"`
-	Script        []byte                 `protobuf:"bytes,3,opt,name=script,proto3" json:"script,omitempty"`
+	Index         int32                  `protobuf:"varint,2,opt,name=index,proto3" json:"index,omitempty"`  // outpoint index of the output
+	Script        []byte                 `protobuf:"bytes,3,opt,name=script,proto3" json:"script,omitempty"` // scriptPubKey; empty for a PQ coin
 	ValueZat      int64                  `protobuf:"varint,4,opt,name=valueZat,proto3" json:"valueZat,omitempty"`
 	Height        uint64                 `protobuf:"varint,5,opt,name=height,proto3" json:"height,omitempty"`
 	unknownFields protoimpl.UnknownFields
