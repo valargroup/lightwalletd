@@ -493,6 +493,17 @@ func (x *TxOut) GetScriptPubKey() []byte {
 // separate chain value pool.
 type CompactPqTxOut struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
+	// The value of the output, in zatoshis.
+	Value uint64 `protobuf:"varint,1,opt,name=value,proto3" json:"value,omitempty"`
+	// The output format. In format 0, the commitment is the SHA-256 hash of
+	// the committed script.
+	Format uint32 `protobuf:"varint,2,opt,name=format,proto3" json:"format,omitempty"`
+	// The signature scheme within the output format. Format 0 defines scheme
+	// 1, Bonsai.
+	Scheme uint32 `protobuf:"varint,3,opt,name=scheme,proto3" json:"scheme,omitempty"`
+	// The commitment to the script that a spend must reveal and satisfy: 32
+	// bytes in format 0.
+	Commitment []byte `protobuf:"bytes,4,opt,name=commitment,proto3" json:"commitment,omitempty"`
 	// The output's index in its transaction's outpoint space. PQ output `j`
 	// (counting from zero, in bundle order) has index `n + j`, where `n` is the
 	// number of outputs of the transaction's transparent bundle, or zero if the
@@ -500,18 +511,7 @@ type CompactPqTxOut struct {
 	// (`txid`, `index`). The server computes the index, so a client does not
 	// need the transparent output count, and the index stays correct when the
 	// server prunes `vout`.
-	Index uint32 `protobuf:"varint,1,opt,name=index,proto3" json:"index,omitempty"`
-	// The value of the output, in zatoshis.
-	Value uint64 `protobuf:"varint,2,opt,name=value,proto3" json:"value,omitempty"`
-	// The output format. In format 0, the commitment is the SHA-256 hash of
-	// the committed script.
-	Format uint32 `protobuf:"varint,3,opt,name=format,proto3" json:"format,omitempty"`
-	// The signature scheme within the output format. Format 0 defines scheme
-	// 1, Bonsai.
-	Scheme uint32 `protobuf:"varint,4,opt,name=scheme,proto3" json:"scheme,omitempty"`
-	// The commitment to the script that a spend must reveal and satisfy: 32
-	// bytes in format 0.
-	Commitment    []byte `protobuf:"bytes,5,opt,name=commitment,proto3" json:"commitment,omitempty"`
+	Index         uint32 `protobuf:"varint,5,opt,name=index,proto3" json:"index,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -546,13 +546,6 @@ func (*CompactPqTxOut) Descriptor() ([]byte, []int) {
 	return file_compact_formats_proto_rawDescGZIP(), []int{5}
 }
 
-func (x *CompactPqTxOut) GetIndex() uint32 {
-	if x != nil {
-		return x.Index
-	}
-	return 0
-}
-
 func (x *CompactPqTxOut) GetValue() uint64 {
 	if x != nil {
 		return x.Value
@@ -579,6 +572,13 @@ func (x *CompactPqTxOut) GetCommitment() []byte {
 		return x.Commitment
 	}
 	return nil
+}
+
+func (x *CompactPqTxOut) GetIndex() uint32 {
+	if x != nil {
+		return x.Index
+	}
+	return 0
 }
 
 // A compact representation of a [Sapling Spend](https://zips.z.cash/protocol/protocol.pdf#spendencodingandconsensus).
@@ -799,13 +799,13 @@ const file_compact_formats_proto_rawDesc = "" +
 	"\x05value\x18\x01 \x01(\x04R\x05value\x12\"\n" +
 	"\fscriptPubKey\x18\x02 \x01(\fR\fscriptPubKey\"\x8c\x01\n" +
 	"\x0eCompactPqTxOut\x12\x14\n" +
-	"\x05index\x18\x01 \x01(\rR\x05index\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\x04R\x05value\x12\x16\n" +
-	"\x06format\x18\x03 \x01(\rR\x06format\x12\x16\n" +
-	"\x06scheme\x18\x04 \x01(\rR\x06scheme\x12\x1e\n" +
+	"\x05value\x18\x01 \x01(\x04R\x05value\x12\x16\n" +
+	"\x06format\x18\x02 \x01(\rR\x06format\x12\x16\n" +
+	"\x06scheme\x18\x03 \x01(\rR\x06scheme\x12\x1e\n" +
 	"\n" +
-	"commitment\x18\x05 \x01(\fR\n" +
-	"commitment\"%\n" +
+	"commitment\x18\x04 \x01(\fR\n" +
+	"commitment\x12\x14\n" +
+	"\x05index\x18\x05 \x01(\rR\x05index\"%\n" +
 	"\x13CompactSaplingSpend\x12\x0e\n" +
 	"\x02nf\x18\x01 \x01(\fR\x02nf\"l\n" +
 	"\x14CompactSaplingOutput\x12\x10\n" +

@@ -563,8 +563,12 @@ type LightdInfo struct {
 	UpgradeName                string                 `protobuf:"bytes,16,opt,name=upgradeName,proto3" json:"upgradeName,omitempty"`                               // name of next pending network upgrade, empty if none scheduled
 	UpgradeHeight              uint64                 `protobuf:"varint,17,opt,name=upgradeHeight,proto3" json:"upgradeHeight,omitempty"`                          // height of next pending upgrade, zero if none is scheduled
 	LightwalletProtocolVersion string                 `protobuf:"bytes,18,opt,name=lightwalletProtocolVersion,proto3" json:"lightwalletProtocolVersion,omitempty"` // version of https://github.com/zcash/lightwallet-protocol served by this server
-	unknownFields              protoimpl.UnknownFields
-	sizeCache                  protoimpl.SizeCache
+	// ztreamer / Bonsai extension, not yet in upstream lightwallet-protocol.
+	// True when this server's transparent address RPCs accept post-quantum
+	// transparent addresses and populate `GetAddressUtxosReply.pq`.
+	PqTransparentSupport bool `protobuf:"varint,19,opt,name=pqTransparentSupport,proto3" json:"pqTransparentSupport,omitempty"`
+	unknownFields        protoimpl.UnknownFields
+	sizeCache            protoimpl.SizeCache
 }
 
 func (x *LightdInfo) Reset() {
@@ -723,16 +727,27 @@ func (x *LightdInfo) GetLightwalletProtocolVersion() string {
 	return ""
 }
 
+func (x *LightdInfo) GetPqTransparentSupport() bool {
+	if x != nil {
+		return x.PqTransparentSupport
+	}
+	return false
+}
+
 // TransparentAddressBlockFilter restricts the results of the GRPC methods that
 // use it to the transactions that involve the given address and were mined in
 // the specified block range. Non-default values for both the address and the
 // block range must be specified. Mempool transactions are not included.
 //
+// When `LightdInfo.pqTransparentSupport` is true, `address` may also be a
+// standalone post-quantum transparent address (provisional Bech32m encoding).
+// See `Address`.
+//
 // The `poolTypes` field of the `range` argument should be ignored.
 // Implementations MAY consider it an error if any pool types are specified.
 type TransparentAddressBlockFilter struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
-	Address       string                 `protobuf:"bytes,1,opt,name=address,proto3" json:"address,omitempty"` // t-address, or a PQ address (see `Address`)
+	Address       string                 `protobuf:"bytes,1,opt,name=address,proto3" json:"address,omitempty"` // legacy t-address or PQ transparent address
 	Range         *BlockRange            `protobuf:"bytes,2,opt,name=range,proto3" json:"range,omitempty"`     // start, end heights only
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -944,21 +959,30 @@ func (x *StandardFee) GetEstimatorVersion() uint32 {
 //
 // The address fields of `Address`, `AddressList`,
 // `TransparentAddressBlockFilter`, `GetAddressUtxosArg` and
-// `GetAddressUtxosReply` hold transparent addresses (t-addresses). On a
-// server that reports `LightdInfo.lightwalletProtocolVersion` v0.7.0-pq.0 or
-// later, each of these strings may instead be a post-quantum (PQ) transparent
-// address. The methods that take them (`GetTaddressTxids`,
-// `GetTaddressTransactions`, `GetTaddressBalance`, `GetTaddressBalanceStream`,
-// `GetAddressUtxos` and `GetAddressUtxosStream`) then also look up the coins
-// of PQ addresses. A PQ address is a lowercase Bech32m string with the
-// human-readable part `tpq` (Mainnet), `tpqtest` (Testnet) or `tpqregtest`
-// (Regtest). This encoding is provisional and may change.
+// `GetAddressUtxosReply` hold transparent addresses (t-addresses). When
+// `LightdInfo.pqTransparentSupport` is true, each of these strings may
+// instead be a standalone post-quantum (PQ) transparent address. The methods
+// that take them (`GetTaddressTxids`, `GetTaddressTransactions`,
+// `GetTaddressBalance`, `GetTaddressBalanceStream`, `GetAddressUtxos` and
+// `GetAddressUtxosStream`) then also look up the coins of PQ addresses.
 //
-// lightwalletd before v0.7.0-pq.0 rejects a PQ address with
-// `InvalidArgument`, because its address check accepts only t-addresses. A
-// wallet that sends a PQ address to such a server therefore gets an error,
-// not an empty result. Other servers may behave differently, so clients MUST
-// check `lightwalletProtocolVersion` before they send a PQ address.
+// A PQ address is a Bech32m string (BIP 350). Its human-readable part is
+// `tpq` on Mainnet, `tpqregtest` on Regtest and `tpqtest` on other test
+// networks. Its data part is two 5-bit words, the output format and the
+// signature scheme, followed by 52 5-bit words that pack the 32-byte
+// commitment with zero padding bits, and the 6-character checksum. The string
+// therefore has 60 characters after the separator `1`. Format 0 defines only
+// scheme 1 (Bonsai), so a valid address begins `tpq1qp`, `tpqtest1qp` or
+// `tpqregtest1qp`. A PQ address is all lowercase or all uppercase, never
+// mixed case. A server accepts only the human-readable part of the network
+// it serves. This encoding is provisional and may change.
+//
+// A server whose `pqTransparentSupport` is false returns `UNIMPLEMENTED` for
+// a valid PQ address. lightwalletd before v0.7.0-pq.0 returns
+// `INVALID_ARGUMENT`, because its address check accepts only t-addresses.
+// Either way, a wallet that sends a PQ address to such a server gets an
+// error, not an empty result. Clients MUST check `pqTransparentSupport`
+// before they send a PQ address.
 type Address struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Address       string                 `protobuf:"bytes,1,opt,name=address,proto3" json:"address,omitempty"` // t-address or PQ address
@@ -1367,11 +1391,79 @@ func (x *SubtreeRoot) GetCompletingBlockHeight() uint64 {
 	return 0
 }
 
+// Output metadata for a v7 post-quantum transparent output, which has no
+// legacy `scriptPubKey`.
+type PqOutputData struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// One-byte output format (`0` for format 0: SHA-256 commitment).
+	Format uint32 `protobuf:"varint,1,opt,name=format,proto3" json:"format,omitempty"`
+	// One-byte signature scheme within `format` (`1` for Bonsai / ZPQ-SHA2-160).
+	Scheme uint32 `protobuf:"varint,2,opt,name=scheme,proto3" json:"scheme,omitempty"`
+	// Commitment to the spending script body (32-byte SHA-256 hash for format 0).
+	Commitment    []byte `protobuf:"bytes,3,opt,name=commitment,proto3" json:"commitment,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *PqOutputData) Reset() {
+	*x = PqOutputData{}
+	mi := &file_service_proto_msgTypes[19]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *PqOutputData) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*PqOutputData) ProtoMessage() {}
+
+func (x *PqOutputData) ProtoReflect() protoreflect.Message {
+	mi := &file_service_proto_msgTypes[19]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use PqOutputData.ProtoReflect.Descriptor instead.
+func (*PqOutputData) Descriptor() ([]byte, []int) {
+	return file_service_proto_rawDescGZIP(), []int{19}
+}
+
+func (x *PqOutputData) GetFormat() uint32 {
+	if x != nil {
+		return x.Format
+	}
+	return 0
+}
+
+func (x *PqOutputData) GetScheme() uint32 {
+	if x != nil {
+		return x.Scheme
+	}
+	return 0
+}
+
+func (x *PqOutputData) GetCommitment() []byte {
+	if x != nil {
+		return x.Commitment
+	}
+	return nil
+}
+
 // Results are sorted by height, which makes it easy to issue another
 // request that picks up from where the previous left off.
+// When `LightdInfo.pqTransparentSupport` is true, `addresses` may contain
+// standalone post-quantum transparent addresses (provisional Bech32m encoding)
+// alongside legacy t-addresses. See `Address`.
 type GetAddressUtxosArg struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
-	Addresses     []string               `protobuf:"bytes,1,rep,name=addresses,proto3" json:"addresses,omitempty"` // t-addresses or PQ addresses (see `Address`)
+	Addresses     []string               `protobuf:"bytes,1,rep,name=addresses,proto3" json:"addresses,omitempty"` // t-addresses or PQ addresses
 	StartHeight   uint64                 `protobuf:"varint,2,opt,name=startHeight,proto3" json:"startHeight,omitempty"`
 	MaxEntries    uint32                 `protobuf:"varint,3,opt,name=maxEntries,proto3" json:"maxEntries,omitempty"` // zero means unlimited
 	unknownFields protoimpl.UnknownFields
@@ -1380,7 +1472,7 @@ type GetAddressUtxosArg struct {
 
 func (x *GetAddressUtxosArg) Reset() {
 	*x = GetAddressUtxosArg{}
-	mi := &file_service_proto_msgTypes[19]
+	mi := &file_service_proto_msgTypes[20]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1392,7 +1484,7 @@ func (x *GetAddressUtxosArg) String() string {
 func (*GetAddressUtxosArg) ProtoMessage() {}
 
 func (x *GetAddressUtxosArg) ProtoReflect() protoreflect.Message {
-	mi := &file_service_proto_msgTypes[19]
+	mi := &file_service_proto_msgTypes[20]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1405,7 +1497,7 @@ func (x *GetAddressUtxosArg) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetAddressUtxosArg.ProtoReflect.Descriptor instead.
 func (*GetAddressUtxosArg) Descriptor() ([]byte, []int) {
-	return file_service_proto_rawDescGZIP(), []int{19}
+	return file_service_proto_rawDescGZIP(), []int{20}
 }
 
 func (x *GetAddressUtxosArg) GetAddresses() []string {
@@ -1430,25 +1522,31 @@ func (x *GetAddressUtxosArg) GetMaxEntries() uint32 {
 }
 
 // A transparent or PQ coin. For a PQ coin, `address` is the PQ address,
-// `script` is empty because PQ outputs have no script, and `index` is the
-// output's index `n + j` in its transaction's outpoint space, where `n` is
-// the transaction's transparent output count and `j` the output's position
-// in its PQ bundle.
+// `script` is empty, and `pq` holds the output's format, scheme and
+// commitment.
 type GetAddressUtxosReply struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Address       string                 `protobuf:"bytes,6,opt,name=address,proto3" json:"address,omitempty"`
-	Txid          []byte                 `protobuf:"bytes,1,opt,name=txid,proto3" json:"txid,omitempty"`
-	Index         int32                  `protobuf:"varint,2,opt,name=index,proto3" json:"index,omitempty"`  // outpoint index of the output
-	Script        []byte                 `protobuf:"bytes,3,opt,name=script,proto3" json:"script,omitempty"` // scriptPubKey; empty for a PQ coin
-	ValueZat      int64                  `protobuf:"varint,4,opt,name=valueZat,proto3" json:"valueZat,omitempty"`
-	Height        uint64                 `protobuf:"varint,5,opt,name=height,proto3" json:"height,omitempty"`
+	state   protoimpl.MessageState `protogen:"open.v1"`
+	Address string                 `protobuf:"bytes,6,opt,name=address,proto3" json:"address,omitempty"`
+	Txid    []byte                 `protobuf:"bytes,1,opt,name=txid,proto3" json:"txid,omitempty"`
+	// Output index in the shared transparent outpoint space: legacy outputs
+	// occupy `0..n-1` and PQ outputs follow at `n + j`, where `n` is the
+	// transaction's transparent output count and `j` the output's position
+	// in its PQ bundle.
+	Index int32 `protobuf:"varint,2,opt,name=index,proto3" json:"index,omitempty"`
+	// Populated with the legacy `scriptPubKey` for P2PKH/P2SH outputs; empty
+	// for post-quantum transparent outputs (where `pq` is set instead).
+	Script   []byte `protobuf:"bytes,3,opt,name=script,proto3" json:"script,omitempty"`
+	ValueZat int64  `protobuf:"varint,4,opt,name=valueZat,proto3" json:"valueZat,omitempty"`
+	Height   uint64 `protobuf:"varint,5,opt,name=height,proto3" json:"height,omitempty"`
+	// Present iff this UTXO is a v7 post-quantum transparent output.
+	Pq            *PqOutputData `protobuf:"bytes,7,opt,name=pq,proto3" json:"pq,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *GetAddressUtxosReply) Reset() {
 	*x = GetAddressUtxosReply{}
-	mi := &file_service_proto_msgTypes[20]
+	mi := &file_service_proto_msgTypes[21]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1460,7 +1558,7 @@ func (x *GetAddressUtxosReply) String() string {
 func (*GetAddressUtxosReply) ProtoMessage() {}
 
 func (x *GetAddressUtxosReply) ProtoReflect() protoreflect.Message {
-	mi := &file_service_proto_msgTypes[20]
+	mi := &file_service_proto_msgTypes[21]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1473,7 +1571,7 @@ func (x *GetAddressUtxosReply) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetAddressUtxosReply.ProtoReflect.Descriptor instead.
 func (*GetAddressUtxosReply) Descriptor() ([]byte, []int) {
-	return file_service_proto_rawDescGZIP(), []int{20}
+	return file_service_proto_rawDescGZIP(), []int{21}
 }
 
 func (x *GetAddressUtxosReply) GetAddress() string {
@@ -1518,6 +1616,13 @@ func (x *GetAddressUtxosReply) GetHeight() uint64 {
 	return 0
 }
 
+func (x *GetAddressUtxosReply) GetPq() *PqOutputData {
+	if x != nil {
+		return x.Pq
+	}
+	return nil
+}
+
 type GetAddressUtxosReplyList struct {
 	state         protoimpl.MessageState  `protogen:"open.v1"`
 	AddressUtxos  []*GetAddressUtxosReply `protobuf:"bytes,1,rep,name=addressUtxos,proto3" json:"addressUtxos,omitempty"`
@@ -1527,7 +1632,7 @@ type GetAddressUtxosReplyList struct {
 
 func (x *GetAddressUtxosReplyList) Reset() {
 	*x = GetAddressUtxosReplyList{}
-	mi := &file_service_proto_msgTypes[21]
+	mi := &file_service_proto_msgTypes[22]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1539,7 +1644,7 @@ func (x *GetAddressUtxosReplyList) String() string {
 func (*GetAddressUtxosReplyList) ProtoMessage() {}
 
 func (x *GetAddressUtxosReplyList) ProtoReflect() protoreflect.Message {
-	mi := &file_service_proto_msgTypes[21]
+	mi := &file_service_proto_msgTypes[22]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1552,7 +1657,7 @@ func (x *GetAddressUtxosReplyList) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetAddressUtxosReplyList.ProtoReflect.Descriptor instead.
 func (*GetAddressUtxosReplyList) Descriptor() ([]byte, []int) {
-	return file_service_proto_rawDescGZIP(), []int{21}
+	return file_service_proto_rawDescGZIP(), []int{22}
 }
 
 func (x *GetAddressUtxosReplyList) GetAddressUtxos() []*GetAddressUtxosReply {
@@ -1586,7 +1691,7 @@ const file_service_proto_rawDesc = "" +
 	"\terrorCode\x18\x01 \x01(\x05R\terrorCode\x12\"\n" +
 	"\ferrorMessage\x18\x02 \x01(\tR\ferrorMessage\"\v\n" +
 	"\tChainSpec\"\a\n" +
-	"\x05Empty\"\xa6\x05\n" +
+	"\x05Empty\"\xda\x05\n" +
 	"\n" +
 	"LightdInfo\x12\x18\n" +
 	"\aversion\x18\x01 \x01(\tR\aversion\x12\x16\n" +
@@ -1607,7 +1712,8 @@ const file_service_proto_rawDesc = "" +
 	"\x0fdonationAddress\x18\x0f \x01(\tR\x0fdonationAddress\x12 \n" +
 	"\vupgradeName\x18\x10 \x01(\tR\vupgradeName\x12$\n" +
 	"\rupgradeHeight\x18\x11 \x01(\x04R\rupgradeHeight\x12>\n" +
-	"\x1alightwalletProtocolVersion\x18\x12 \x01(\tR\x1alightwalletProtocolVersion\"r\n" +
+	"\x1alightwalletProtocolVersion\x18\x12 \x01(\tR\x1alightwalletProtocolVersion\x122\n" +
+	"\x14pqTransparentSupport\x18\x13 \x01(\bR\x14pqTransparentSupport\"r\n" +
 	"\x1dTransparentAddressBlockFilter\x12\x18\n" +
 	"\aaddress\x18\x01 \x01(\tR\aaddress\x127\n" +
 	"\x05range\x18\x02 \x01(\v2!.cash.z.wallet.sdk.rpc.BlockRangeR\x05range\"*\n" +
@@ -1649,20 +1755,27 @@ const file_service_proto_rawDesc = "" +
 	"\vSubtreeRoot\x12\x1a\n" +
 	"\brootHash\x18\x02 \x01(\fR\brootHash\x120\n" +
 	"\x13completingBlockHash\x18\x03 \x01(\fR\x13completingBlockHash\x124\n" +
-	"\x15completingBlockHeight\x18\x04 \x01(\x04R\x15completingBlockHeight\"t\n" +
+	"\x15completingBlockHeight\x18\x04 \x01(\x04R\x15completingBlockHeight\"^\n" +
+	"\fPqOutputData\x12\x16\n" +
+	"\x06format\x18\x01 \x01(\rR\x06format\x12\x16\n" +
+	"\x06scheme\x18\x02 \x01(\rR\x06scheme\x12\x1e\n" +
+	"\n" +
+	"commitment\x18\x03 \x01(\fR\n" +
+	"commitment\"t\n" +
 	"\x12GetAddressUtxosArg\x12\x1c\n" +
 	"\taddresses\x18\x01 \x03(\tR\taddresses\x12 \n" +
 	"\vstartHeight\x18\x02 \x01(\x04R\vstartHeight\x12\x1e\n" +
 	"\n" +
 	"maxEntries\x18\x03 \x01(\rR\n" +
-	"maxEntries\"\xa6\x01\n" +
+	"maxEntries\"\xdb\x01\n" +
 	"\x14GetAddressUtxosReply\x12\x18\n" +
 	"\aaddress\x18\x06 \x01(\tR\aaddress\x12\x12\n" +
 	"\x04txid\x18\x01 \x01(\fR\x04txid\x12\x14\n" +
 	"\x05index\x18\x02 \x01(\x05R\x05index\x12\x16\n" +
 	"\x06script\x18\x03 \x01(\fR\x06script\x12\x1a\n" +
 	"\bvalueZat\x18\x04 \x01(\x03R\bvalueZat\x12\x16\n" +
-	"\x06height\x18\x05 \x01(\x04R\x06height\"k\n" +
+	"\x06height\x18\x05 \x01(\x04R\x06height\x123\n" +
+	"\x02pq\x18\a \x01(\v2#.cash.z.wallet.sdk.rpc.PqOutputDataR\x02pq\"k\n" +
 	"\x18GetAddressUtxosReplyList\x12O\n" +
 	"\faddressUtxos\x18\x01 \x03(\v2+.cash.z.wallet.sdk.rpc.GetAddressUtxosReplyR\faddressUtxos*n\n" +
 	"\bPoolType\x12\x15\n" +
@@ -1712,7 +1825,7 @@ func file_service_proto_rawDescGZIP() []byte {
 }
 
 var file_service_proto_enumTypes = make([]protoimpl.EnumInfo, 2)
-var file_service_proto_msgTypes = make([]protoimpl.MessageInfo, 22)
+var file_service_proto_msgTypes = make([]protoimpl.MessageInfo, 23)
 var file_service_proto_goTypes = []any{
 	(PoolType)(0),                         // 0: cash.z.wallet.sdk.rpc.PoolType
 	(ShieldedProtocol)(0),                 // 1: cash.z.wallet.sdk.rpc.ShieldedProtocol
@@ -1735,11 +1848,12 @@ var file_service_proto_goTypes = []any{
 	(*TreeState)(nil),                     // 18: cash.z.wallet.sdk.rpc.TreeState
 	(*GetSubtreeRootsArg)(nil),            // 19: cash.z.wallet.sdk.rpc.GetSubtreeRootsArg
 	(*SubtreeRoot)(nil),                   // 20: cash.z.wallet.sdk.rpc.SubtreeRoot
-	(*GetAddressUtxosArg)(nil),            // 21: cash.z.wallet.sdk.rpc.GetAddressUtxosArg
-	(*GetAddressUtxosReply)(nil),          // 22: cash.z.wallet.sdk.rpc.GetAddressUtxosReply
-	(*GetAddressUtxosReplyList)(nil),      // 23: cash.z.wallet.sdk.rpc.GetAddressUtxosReplyList
-	(*CompactBlock)(nil),                  // 24: cash.z.wallet.sdk.rpc.CompactBlock
-	(*CompactTx)(nil),                     // 25: cash.z.wallet.sdk.rpc.CompactTx
+	(*PqOutputData)(nil),                  // 21: cash.z.wallet.sdk.rpc.PqOutputData
+	(*GetAddressUtxosArg)(nil),            // 22: cash.z.wallet.sdk.rpc.GetAddressUtxosArg
+	(*GetAddressUtxosReply)(nil),          // 23: cash.z.wallet.sdk.rpc.GetAddressUtxosReply
+	(*GetAddressUtxosReplyList)(nil),      // 24: cash.z.wallet.sdk.rpc.GetAddressUtxosReplyList
+	(*CompactBlock)(nil),                  // 25: cash.z.wallet.sdk.rpc.CompactBlock
+	(*CompactTx)(nil),                     // 26: cash.z.wallet.sdk.rpc.CompactTx
 }
 var file_service_proto_depIdxs = []int32{
 	2,  // 0: cash.z.wallet.sdk.rpc.BlockRange.start:type_name -> cash.z.wallet.sdk.rpc.BlockID
@@ -1749,54 +1863,55 @@ var file_service_proto_depIdxs = []int32{
 	3,  // 4: cash.z.wallet.sdk.rpc.TransparentAddressBlockFilter.range:type_name -> cash.z.wallet.sdk.rpc.BlockRange
 	0,  // 5: cash.z.wallet.sdk.rpc.GetMempoolTxRequest.poolTypes:type_name -> cash.z.wallet.sdk.rpc.PoolType
 	1,  // 6: cash.z.wallet.sdk.rpc.GetSubtreeRootsArg.shieldedProtocol:type_name -> cash.z.wallet.sdk.rpc.ShieldedProtocol
-	22, // 7: cash.z.wallet.sdk.rpc.GetAddressUtxosReplyList.addressUtxos:type_name -> cash.z.wallet.sdk.rpc.GetAddressUtxosReply
-	7,  // 8: cash.z.wallet.sdk.rpc.CompactTxStreamer.GetLatestBlock:input_type -> cash.z.wallet.sdk.rpc.ChainSpec
-	2,  // 9: cash.z.wallet.sdk.rpc.CompactTxStreamer.GetBlock:input_type -> cash.z.wallet.sdk.rpc.BlockID
-	2,  // 10: cash.z.wallet.sdk.rpc.CompactTxStreamer.GetBlockNullifiers:input_type -> cash.z.wallet.sdk.rpc.BlockID
-	3,  // 11: cash.z.wallet.sdk.rpc.CompactTxStreamer.GetBlockRange:input_type -> cash.z.wallet.sdk.rpc.BlockRange
-	3,  // 12: cash.z.wallet.sdk.rpc.CompactTxStreamer.GetBlockRangeNullifiers:input_type -> cash.z.wallet.sdk.rpc.BlockRange
-	4,  // 13: cash.z.wallet.sdk.rpc.CompactTxStreamer.GetTransaction:input_type -> cash.z.wallet.sdk.rpc.TxFilter
-	5,  // 14: cash.z.wallet.sdk.rpc.CompactTxStreamer.SendTransaction:input_type -> cash.z.wallet.sdk.rpc.RawTransaction
-	10, // 15: cash.z.wallet.sdk.rpc.CompactTxStreamer.GetTaddressTxids:input_type -> cash.z.wallet.sdk.rpc.TransparentAddressBlockFilter
-	10, // 16: cash.z.wallet.sdk.rpc.CompactTxStreamer.GetTaddressTransactions:input_type -> cash.z.wallet.sdk.rpc.TransparentAddressBlockFilter
-	15, // 17: cash.z.wallet.sdk.rpc.CompactTxStreamer.GetTaddressBalance:input_type -> cash.z.wallet.sdk.rpc.AddressList
-	14, // 18: cash.z.wallet.sdk.rpc.CompactTxStreamer.GetTaddressBalanceStream:input_type -> cash.z.wallet.sdk.rpc.Address
-	17, // 19: cash.z.wallet.sdk.rpc.CompactTxStreamer.GetMempoolTx:input_type -> cash.z.wallet.sdk.rpc.GetMempoolTxRequest
-	8,  // 20: cash.z.wallet.sdk.rpc.CompactTxStreamer.GetMempoolStream:input_type -> cash.z.wallet.sdk.rpc.Empty
-	2,  // 21: cash.z.wallet.sdk.rpc.CompactTxStreamer.GetTreeState:input_type -> cash.z.wallet.sdk.rpc.BlockID
-	8,  // 22: cash.z.wallet.sdk.rpc.CompactTxStreamer.GetLatestTreeState:input_type -> cash.z.wallet.sdk.rpc.Empty
-	19, // 23: cash.z.wallet.sdk.rpc.CompactTxStreamer.GetSubtreeRoots:input_type -> cash.z.wallet.sdk.rpc.GetSubtreeRootsArg
-	21, // 24: cash.z.wallet.sdk.rpc.CompactTxStreamer.GetAddressUtxos:input_type -> cash.z.wallet.sdk.rpc.GetAddressUtxosArg
-	21, // 25: cash.z.wallet.sdk.rpc.CompactTxStreamer.GetAddressUtxosStream:input_type -> cash.z.wallet.sdk.rpc.GetAddressUtxosArg
-	8,  // 26: cash.z.wallet.sdk.rpc.CompactTxStreamer.GetLightdInfo:input_type -> cash.z.wallet.sdk.rpc.Empty
-	8,  // 27: cash.z.wallet.sdk.rpc.CompactTxStreamer.GetStandardFee:input_type -> cash.z.wallet.sdk.rpc.Empty
-	11, // 28: cash.z.wallet.sdk.rpc.CompactTxStreamer.Ping:input_type -> cash.z.wallet.sdk.rpc.Duration
-	2,  // 29: cash.z.wallet.sdk.rpc.CompactTxStreamer.GetLatestBlock:output_type -> cash.z.wallet.sdk.rpc.BlockID
-	24, // 30: cash.z.wallet.sdk.rpc.CompactTxStreamer.GetBlock:output_type -> cash.z.wallet.sdk.rpc.CompactBlock
-	24, // 31: cash.z.wallet.sdk.rpc.CompactTxStreamer.GetBlockNullifiers:output_type -> cash.z.wallet.sdk.rpc.CompactBlock
-	24, // 32: cash.z.wallet.sdk.rpc.CompactTxStreamer.GetBlockRange:output_type -> cash.z.wallet.sdk.rpc.CompactBlock
-	24, // 33: cash.z.wallet.sdk.rpc.CompactTxStreamer.GetBlockRangeNullifiers:output_type -> cash.z.wallet.sdk.rpc.CompactBlock
-	5,  // 34: cash.z.wallet.sdk.rpc.CompactTxStreamer.GetTransaction:output_type -> cash.z.wallet.sdk.rpc.RawTransaction
-	6,  // 35: cash.z.wallet.sdk.rpc.CompactTxStreamer.SendTransaction:output_type -> cash.z.wallet.sdk.rpc.SendResponse
-	5,  // 36: cash.z.wallet.sdk.rpc.CompactTxStreamer.GetTaddressTxids:output_type -> cash.z.wallet.sdk.rpc.RawTransaction
-	5,  // 37: cash.z.wallet.sdk.rpc.CompactTxStreamer.GetTaddressTransactions:output_type -> cash.z.wallet.sdk.rpc.RawTransaction
-	16, // 38: cash.z.wallet.sdk.rpc.CompactTxStreamer.GetTaddressBalance:output_type -> cash.z.wallet.sdk.rpc.Balance
-	16, // 39: cash.z.wallet.sdk.rpc.CompactTxStreamer.GetTaddressBalanceStream:output_type -> cash.z.wallet.sdk.rpc.Balance
-	25, // 40: cash.z.wallet.sdk.rpc.CompactTxStreamer.GetMempoolTx:output_type -> cash.z.wallet.sdk.rpc.CompactTx
-	5,  // 41: cash.z.wallet.sdk.rpc.CompactTxStreamer.GetMempoolStream:output_type -> cash.z.wallet.sdk.rpc.RawTransaction
-	18, // 42: cash.z.wallet.sdk.rpc.CompactTxStreamer.GetTreeState:output_type -> cash.z.wallet.sdk.rpc.TreeState
-	18, // 43: cash.z.wallet.sdk.rpc.CompactTxStreamer.GetLatestTreeState:output_type -> cash.z.wallet.sdk.rpc.TreeState
-	20, // 44: cash.z.wallet.sdk.rpc.CompactTxStreamer.GetSubtreeRoots:output_type -> cash.z.wallet.sdk.rpc.SubtreeRoot
-	23, // 45: cash.z.wallet.sdk.rpc.CompactTxStreamer.GetAddressUtxos:output_type -> cash.z.wallet.sdk.rpc.GetAddressUtxosReplyList
-	22, // 46: cash.z.wallet.sdk.rpc.CompactTxStreamer.GetAddressUtxosStream:output_type -> cash.z.wallet.sdk.rpc.GetAddressUtxosReply
-	9,  // 47: cash.z.wallet.sdk.rpc.CompactTxStreamer.GetLightdInfo:output_type -> cash.z.wallet.sdk.rpc.LightdInfo
-	13, // 48: cash.z.wallet.sdk.rpc.CompactTxStreamer.GetStandardFee:output_type -> cash.z.wallet.sdk.rpc.StandardFee
-	12, // 49: cash.z.wallet.sdk.rpc.CompactTxStreamer.Ping:output_type -> cash.z.wallet.sdk.rpc.PingResponse
-	29, // [29:50] is the sub-list for method output_type
-	8,  // [8:29] is the sub-list for method input_type
-	8,  // [8:8] is the sub-list for extension type_name
-	8,  // [8:8] is the sub-list for extension extendee
-	0,  // [0:8] is the sub-list for field type_name
+	21, // 7: cash.z.wallet.sdk.rpc.GetAddressUtxosReply.pq:type_name -> cash.z.wallet.sdk.rpc.PqOutputData
+	23, // 8: cash.z.wallet.sdk.rpc.GetAddressUtxosReplyList.addressUtxos:type_name -> cash.z.wallet.sdk.rpc.GetAddressUtxosReply
+	7,  // 9: cash.z.wallet.sdk.rpc.CompactTxStreamer.GetLatestBlock:input_type -> cash.z.wallet.sdk.rpc.ChainSpec
+	2,  // 10: cash.z.wallet.sdk.rpc.CompactTxStreamer.GetBlock:input_type -> cash.z.wallet.sdk.rpc.BlockID
+	2,  // 11: cash.z.wallet.sdk.rpc.CompactTxStreamer.GetBlockNullifiers:input_type -> cash.z.wallet.sdk.rpc.BlockID
+	3,  // 12: cash.z.wallet.sdk.rpc.CompactTxStreamer.GetBlockRange:input_type -> cash.z.wallet.sdk.rpc.BlockRange
+	3,  // 13: cash.z.wallet.sdk.rpc.CompactTxStreamer.GetBlockRangeNullifiers:input_type -> cash.z.wallet.sdk.rpc.BlockRange
+	4,  // 14: cash.z.wallet.sdk.rpc.CompactTxStreamer.GetTransaction:input_type -> cash.z.wallet.sdk.rpc.TxFilter
+	5,  // 15: cash.z.wallet.sdk.rpc.CompactTxStreamer.SendTransaction:input_type -> cash.z.wallet.sdk.rpc.RawTransaction
+	10, // 16: cash.z.wallet.sdk.rpc.CompactTxStreamer.GetTaddressTxids:input_type -> cash.z.wallet.sdk.rpc.TransparentAddressBlockFilter
+	10, // 17: cash.z.wallet.sdk.rpc.CompactTxStreamer.GetTaddressTransactions:input_type -> cash.z.wallet.sdk.rpc.TransparentAddressBlockFilter
+	15, // 18: cash.z.wallet.sdk.rpc.CompactTxStreamer.GetTaddressBalance:input_type -> cash.z.wallet.sdk.rpc.AddressList
+	14, // 19: cash.z.wallet.sdk.rpc.CompactTxStreamer.GetTaddressBalanceStream:input_type -> cash.z.wallet.sdk.rpc.Address
+	17, // 20: cash.z.wallet.sdk.rpc.CompactTxStreamer.GetMempoolTx:input_type -> cash.z.wallet.sdk.rpc.GetMempoolTxRequest
+	8,  // 21: cash.z.wallet.sdk.rpc.CompactTxStreamer.GetMempoolStream:input_type -> cash.z.wallet.sdk.rpc.Empty
+	2,  // 22: cash.z.wallet.sdk.rpc.CompactTxStreamer.GetTreeState:input_type -> cash.z.wallet.sdk.rpc.BlockID
+	8,  // 23: cash.z.wallet.sdk.rpc.CompactTxStreamer.GetLatestTreeState:input_type -> cash.z.wallet.sdk.rpc.Empty
+	19, // 24: cash.z.wallet.sdk.rpc.CompactTxStreamer.GetSubtreeRoots:input_type -> cash.z.wallet.sdk.rpc.GetSubtreeRootsArg
+	22, // 25: cash.z.wallet.sdk.rpc.CompactTxStreamer.GetAddressUtxos:input_type -> cash.z.wallet.sdk.rpc.GetAddressUtxosArg
+	22, // 26: cash.z.wallet.sdk.rpc.CompactTxStreamer.GetAddressUtxosStream:input_type -> cash.z.wallet.sdk.rpc.GetAddressUtxosArg
+	8,  // 27: cash.z.wallet.sdk.rpc.CompactTxStreamer.GetLightdInfo:input_type -> cash.z.wallet.sdk.rpc.Empty
+	8,  // 28: cash.z.wallet.sdk.rpc.CompactTxStreamer.GetStandardFee:input_type -> cash.z.wallet.sdk.rpc.Empty
+	11, // 29: cash.z.wallet.sdk.rpc.CompactTxStreamer.Ping:input_type -> cash.z.wallet.sdk.rpc.Duration
+	2,  // 30: cash.z.wallet.sdk.rpc.CompactTxStreamer.GetLatestBlock:output_type -> cash.z.wallet.sdk.rpc.BlockID
+	25, // 31: cash.z.wallet.sdk.rpc.CompactTxStreamer.GetBlock:output_type -> cash.z.wallet.sdk.rpc.CompactBlock
+	25, // 32: cash.z.wallet.sdk.rpc.CompactTxStreamer.GetBlockNullifiers:output_type -> cash.z.wallet.sdk.rpc.CompactBlock
+	25, // 33: cash.z.wallet.sdk.rpc.CompactTxStreamer.GetBlockRange:output_type -> cash.z.wallet.sdk.rpc.CompactBlock
+	25, // 34: cash.z.wallet.sdk.rpc.CompactTxStreamer.GetBlockRangeNullifiers:output_type -> cash.z.wallet.sdk.rpc.CompactBlock
+	5,  // 35: cash.z.wallet.sdk.rpc.CompactTxStreamer.GetTransaction:output_type -> cash.z.wallet.sdk.rpc.RawTransaction
+	6,  // 36: cash.z.wallet.sdk.rpc.CompactTxStreamer.SendTransaction:output_type -> cash.z.wallet.sdk.rpc.SendResponse
+	5,  // 37: cash.z.wallet.sdk.rpc.CompactTxStreamer.GetTaddressTxids:output_type -> cash.z.wallet.sdk.rpc.RawTransaction
+	5,  // 38: cash.z.wallet.sdk.rpc.CompactTxStreamer.GetTaddressTransactions:output_type -> cash.z.wallet.sdk.rpc.RawTransaction
+	16, // 39: cash.z.wallet.sdk.rpc.CompactTxStreamer.GetTaddressBalance:output_type -> cash.z.wallet.sdk.rpc.Balance
+	16, // 40: cash.z.wallet.sdk.rpc.CompactTxStreamer.GetTaddressBalanceStream:output_type -> cash.z.wallet.sdk.rpc.Balance
+	26, // 41: cash.z.wallet.sdk.rpc.CompactTxStreamer.GetMempoolTx:output_type -> cash.z.wallet.sdk.rpc.CompactTx
+	5,  // 42: cash.z.wallet.sdk.rpc.CompactTxStreamer.GetMempoolStream:output_type -> cash.z.wallet.sdk.rpc.RawTransaction
+	18, // 43: cash.z.wallet.sdk.rpc.CompactTxStreamer.GetTreeState:output_type -> cash.z.wallet.sdk.rpc.TreeState
+	18, // 44: cash.z.wallet.sdk.rpc.CompactTxStreamer.GetLatestTreeState:output_type -> cash.z.wallet.sdk.rpc.TreeState
+	20, // 45: cash.z.wallet.sdk.rpc.CompactTxStreamer.GetSubtreeRoots:output_type -> cash.z.wallet.sdk.rpc.SubtreeRoot
+	24, // 46: cash.z.wallet.sdk.rpc.CompactTxStreamer.GetAddressUtxos:output_type -> cash.z.wallet.sdk.rpc.GetAddressUtxosReplyList
+	23, // 47: cash.z.wallet.sdk.rpc.CompactTxStreamer.GetAddressUtxosStream:output_type -> cash.z.wallet.sdk.rpc.GetAddressUtxosReply
+	9,  // 48: cash.z.wallet.sdk.rpc.CompactTxStreamer.GetLightdInfo:output_type -> cash.z.wallet.sdk.rpc.LightdInfo
+	13, // 49: cash.z.wallet.sdk.rpc.CompactTxStreamer.GetStandardFee:output_type -> cash.z.wallet.sdk.rpc.StandardFee
+	12, // 50: cash.z.wallet.sdk.rpc.CompactTxStreamer.Ping:output_type -> cash.z.wallet.sdk.rpc.PingResponse
+	30, // [30:51] is the sub-list for method output_type
+	9,  // [9:30] is the sub-list for method input_type
+	9,  // [9:9] is the sub-list for extension type_name
+	9,  // [9:9] is the sub-list for extension extendee
+	0,  // [0:9] is the sub-list for field type_name
 }
 
 func init() { file_service_proto_init() }
@@ -1811,7 +1926,7 @@ func file_service_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_service_proto_rawDesc), len(file_service_proto_rawDesc)),
 			NumEnums:      2,
-			NumMessages:   22,
+			NumMessages:   23,
 			NumExtensions: 0,
 			NumServices:   1,
 		},
