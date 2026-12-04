@@ -72,6 +72,7 @@ func resetGlobals() {
 	lastMempool = time.Time{}
 	mempoolRefreshing = false
 	mempoolPartial = nil
+	common.SetPQSupport("", false)
 }
 
 func TestMain(m *testing.M) {

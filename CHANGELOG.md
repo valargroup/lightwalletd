@@ -27,11 +27,24 @@ The most recent changes are listed first.
 - The transparent address methods accept post-quantum (PQ) addresses as well as
   t-addresses: `GetTaddressTxids`, `GetTaddressTransactions`,
   `GetTaddressBalance`, `GetTaddressBalanceStream`, `GetAddressUtxos` and
-  `GetAddressUtxosStream`. Lightwalletd forwards them to the node, which
-  decodes them. A PQ address is a lowercase Bech32m string with the
-  human-readable part `tpq`, `tpqtest` or `tpqregtest` and 61 characters after
-  the separator. This encoding is provisional. A UTXO reply for a PQ coin has an
-  empty `script`, and its `index` is the outpoint index `n + j`.
+  `GetAddressUtxosStream`. The encoding matches Zakura and ztreamer
+  (zcashlabs/ztreamer#402) and is provisional. A PQ address is a Bech32m
+  string with 60 characters after the separator. Its human-readable part must
+  be the served chain's: `tpq` (Mainnet), `tpqregtest` (Regtest) or `tpqtest`
+  (other test networks). Lightwalletd checks the checksum, the case, the
+  `(format, scheme)` pair and the padding. It rejects an invalid or
+  wrong-network address with `InvalidArgument`, and sends a valid one to the
+  node in lowercase.
+
+- `GetLightdInfo` reports `pqTransparentSupport`. Lightwalletd probes the node
+  with `getaddressbalance` and a zero-commitment PQ address at startup and
+  every minute after. A JSON-RPC error means no support. Without support, a
+  valid PQ address gets `Unimplemented` and does not reach the node. Darkside
+  mode reports support after `Reset`.
+
+- A UTXO reply for a PQ coin has an empty `script` and sets `pq` to the
+  format, scheme and commitment that its address encodes. Its `index` is the
+  outpoint index `n + j`.
 
 ## [0.6.3] - 2026-11-24
 

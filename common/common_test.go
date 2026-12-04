@@ -129,6 +129,7 @@ func resetGlobals() {
 	g_txList = nil
 	g_refreshing = false
 	g_generation = 0
+	SetPQSupport("", false)
 }
 
 // ------------------------------------------ GetLightdInfo()

@@ -257,7 +257,7 @@ func TestDarksideGetSubtreeRootsZeroMaxEntriesReturnsAll(t *testing.T) {
 // The darkside getaddressutxos mock matches addresses by string, so it serves
 // a post-quantum (PQ) coin, with its empty script, like any other coin.
 func TestDarksideGetaddressutxosServesPQCoin(t *testing.T) {
-	const pqAddr = "tpqregtest1qqqjqgfzyvjz2f389q5j52ev95hz7vp3xgengdfkxuurjw3m8s7nu0czygqh4"
+	const pqAddr = "tpqregtest1qpyqsjygeyy5nzw2pf9g4jctfw9ucrzv3nxs6nvdec8yark0pa8clspp39ym"
 	defer DarksideClearAddressUtxos()
 	pqCoin := ZcashdRpcReplyGetaddressutxos{
 		Address:     pqAddr,

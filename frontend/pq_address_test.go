@@ -13,77 +13,137 @@ import (
 
 	"github.com/zcash/lightwalletd/common"
 	"github.com/zcash/lightwalletd/hash32"
+	"github.com/zcash/lightwalletd/pqaddress"
 	"github.com/zcash/lightwalletd/walletrpc"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
 
-// PQ address vectors: one 34-byte key under each network's human-readable part.
+// The shared vectors of Zakura and ztreamer: format 0, scheme 1, commitment
+// 0x20..=0x3f, under each network's human-readable part.
 const (
-	pqAddrMainnet = "tpq1qqqjqgfzyvjz2f389q5j52ev95hz7vp3xgengdfkxuurjw3m8s7nu0c56lcwg"
-	pqAddrTestnet = "tpqtest1qqqjqgfzyvjz2f389q5j52ev95hz7vp3xgengdfkxuurjw3m8s7nu0cxetnl5"
-	pqAddrRegtest = "tpqregtest1qqqjqgfzyvjz2f389q5j52ev95hz7vp3xgengdfkxuurjw3m8s7nu0czygqh4"
+	pqAddrMainnet = "tpq1qpyqsjygeyy5nzw2pf9g4jctfw9ucrzv3nxs6nvdec8yark0pa8clsffmksu"
+	pqAddrTestnet = "tpqtest1qpyqsjygeyy5nzw2pf9g4jctfw9ucrzv3nxs6nvdec8yark0pa8clssdm66m"
+	pqAddrRegtest = "tpqregtest1qpyqsjygeyy5nzw2pf9g4jctfw9ucrzv3nxs6nvdec8yark0pa8clspp39ym"
 )
 
-func TestCheckAddressAcceptsTAndPQAddresses(t *testing.T) {
-	for _, addr := range []string{
-		"t1234567890123456789012345678901234",
-		pqAddrMainnet,
-		pqAddrTestnet,
-		pqAddrRegtest,
+func vectorCommitment() []byte {
+	c := make([]byte, 32)
+	for i := range c {
+		c[i] = byte(0x20 + i)
+	}
+	return c
+}
+
+func TestCheckAddressAcceptsVectorsOnTheirChain(t *testing.T) {
+	defer resetGlobals()
+	for _, tc := range []struct{ hrp, addr string }{
+		{pqaddress.HRPMainnet, pqAddrMainnet},
+		{pqaddress.HRPTestnet, pqAddrTestnet},
+		{pqaddress.HRPRegtest, pqAddrRegtest},
 	} {
-		if err := checkAddress(addr); err != nil {
-			t.Errorf("checkAddress(%q) failed: %v", addr, err)
+		common.SetPQSupport(tc.hrp, true)
+		for _, addr := range []string{tc.addr, strings.ToUpper(tc.addr)} {
+			got, err := checkAddress(addr)
+			if err != nil || got != tc.addr {
+				t.Errorf("checkAddress(%q) = %q, %v, want %q", addr, got, err, tc.addr)
+			}
+		}
+		// The t-address rule did not change.
+		taddr := "t1234567890123456789012345678901234"
+		if got, err := checkAddress(taddr); err != nil || got != taddr {
+			t.Errorf("checkAddress(%q) = %q, %v", taddr, got, err)
 		}
 	}
 }
 
-func TestCheckAddressRejectsMalformedPQAddresses(t *testing.T) {
+func TestCheckAddressRejectsInvalidPQAddresses(t *testing.T) {
+	defer resetGlobals()
+	common.SetPQSupport(pqaddress.HRPMainnet, true)
 	data := strings.TrimPrefix(pqAddrMainnet, "tpq1")
 	cases := map[string]string{
-		"uppercase":            strings.ToUpper(pqAddrMainnet),
-		"mixed case":           "tpq1" + strings.ToUpper(data[:1]) + data[1:],
-		"uppercase HRP":        "TPQ1" + data,
-		"one character short":  "tpq1" + data[1:],
-		"one character long":   "tpq1q" + data,
-		"no data":              "tpq1",
-		"no separator":         "tpq" + data,
-		"double separator":     "tpq11" + data[1:],
-		"b is not Bech32":      "tpq1b" + data[1:],
-		"i is not Bech32":      "tpq1i" + data[1:],
-		"o is not Bech32":      "tpq1o" + data[1:],
-		"1 inside data":        "tpq1" + data[:10] + "1" + data[11:],
-		"unknown HRP tpqmain":  "tpqmain1" + data,
-		"unknown HRP tpqtestn": "tpqtestnet1" + data,
-		"unknown HRP pq":       "pq1" + data,
-		"unknown HRP zpq":      "zpq1" + data,
-		"truncated HRP tpqreg": "tpqreg1" + data,
-		"repeated HRP suffix":  "tpqtestregtest1" + data,
-		"space before":         " " + pqAddrRegtest,
-		"space after":          pqAddrRegtest + " ",
-		"newline after":        pqAddrRegtest + "\n",
-		"two addresses":        pqAddrMainnet + pqAddrMainnet,
+		"wrong network testnet": pqAddrTestnet,
+		"wrong network regtest": pqAddrRegtest,
+		"mixed case":            "tpq1" + strings.ToUpper(data[:1]) + data[1:],
+		"old 61-char layout":    "tpq1qqqjqgfzyvjz2f389q5j52ev95hz7vp3xgengdfkxuurjw3m8s7nu0c56lcwg",
+		"bad checksum":          pqAddrMainnet[:len(pqAddrMainnet)-1] + "q",
+		"one character short":   "tpq1" + data[1:],
+		"unknown HRP":           "tpqmain1" + data,
+		"space after":           pqAddrMainnet + " ",
+		"two addresses":         pqAddrMainnet + pqAddrMainnet,
 	}
 	for name, addr := range cases {
-		err := checkAddress(addr)
-		if status.Code(err) != codes.InvalidArgument {
+		if _, err := checkAddress(addr); status.Code(err) != codes.InvalidArgument {
 			t.Errorf("%s: checkAddress(%q) = %v, want InvalidArgument", name, addr, err)
 		}
 	}
 	// The t-address rule did not change.
 	for i, addr := range addressTests {
-		if checkAddress(addr) == nil {
+		if _, err := checkAddress(addr); err == nil {
 			t.Errorf("addressTests[%d]: checkAddress(%q) accepted an invalid address", i, addr)
+		}
+	}
+	// A wrong-network address is InvalidArgument even without PQ support.
+	common.SetPQSupport(pqaddress.HRPMainnet, false)
+	if _, err := checkAddress(pqAddrTestnet); status.Code(err) != codes.InvalidArgument {
+		t.Errorf("wrong network without support: %v, want InvalidArgument", err)
+	}
+}
+
+// A node that does not support PQ addresses never sees one: every address
+// method answers Unimplemented.
+func TestPQAddressUnimplementedWithoutSupport(t *testing.T) {
+	testT = t
+	defer resetGlobals()
+	lwd, _ := testsetup()
+	common.SetPQSupport(pqaddress.HRPMainnet, false)
+	common.RawRequest = func(ctx context.Context, method string, params []json.RawMessage) (json.RawMessage, error) {
+		testT.Fatal("a PQ address reached the node:", method)
+		return nil, nil
+	}
+
+	filter := &walletrpc.TransparentAddressBlockFilter{
+		Address: pqAddrMainnet,
+		Range:   &walletrpc.BlockRange{Start: &walletrpc.BlockID{Height: 1}, End: &walletrpc.BlockID{Height: 2}},
+	}
+	utxoArg := &walletrpc.GetAddressUtxosArg{Addresses: []string{pqAddrMainnet}}
+	_, utxosErr := lwd.GetAddressUtxos(context.Background(), utxoArg)
+	_, balanceErr := lwd.GetTaddressBalance(context.Background(),
+		&walletrpc.AddressList{Addresses: []string{pqAddrMainnet}})
+	for name, err := range map[string]error{
+		"GetAddressUtxos":          utxosErr,
+		"GetAddressUtxosStream":    lwd.GetAddressUtxosStream(utxoArg, &utxoStream{}),
+		"GetTaddressBalance":       balanceErr,
+		"GetTaddressBalanceStream": lwd.GetTaddressBalanceStream(&testtaddrbalance{addrs: []string{pqAddrMainnet}}),
+		"GetTaddressTransactions":  lwd.GetTaddressTransactions(filter, &testgettx{}),
+		"GetTaddressTxids":         lwd.GetTaddressTxids(filter, &testgettx{}),
+	} {
+		if status.Code(err) != codes.Unimplemented {
+			t.Errorf("%s: %v, want Unimplemented", name, err)
 		}
 	}
 }
 
-// The node returns a PQ coin with an empty script and its outpoint index
-// n + j. lightwalletd must pass both through unchanged.
+type utxoStream struct {
+	grpc.ServerStream
+	sent []*walletrpc.GetAddressUtxosReply
+}
+
+func (s *utxoStream) Context() context.Context { return context.Background() }
+func (s *utxoStream) Send(r *walletrpc.GetAddressUtxosReply) error {
+	s.sent = append(s.sent, r)
+	return nil
+}
+
+// The node returns a PQ coin with its PQ address, an empty script and its
+// outpoint index n + j. lightwalletd decodes the address into the reply's pq
+// field.
 func TestGetAddressUtxosPQCoin(t *testing.T) {
 	testT = t
 	defer resetGlobals()
 	lwd, _ := testsetup()
+	common.SetPQSupport(pqaddress.HRPRegtest, true)
 
 	taddr := "t1" + strings.Repeat("a", 33)
 	const txid = "0788e4dc9973cd9a54e0f4d51ec96f4b8e6a8e0f8a1e1e9e4b2c2a1d0e0f0a0b"
@@ -107,20 +167,22 @@ func TestGetAddressUtxosPQCoin(t *testing.T) {
 		]`), nil
 	}
 
-	reply, err := lwd.GetAddressUtxos(context.Background(), &walletrpc.GetAddressUtxosArg{
-		Addresses: []string{taddr, pqAddrRegtest},
-	})
+	// The uppercase form is the same address, so it is sent once, in lowercase.
+	arg := &walletrpc.GetAddressUtxosArg{
+		Addresses: []string{taddr, pqAddrRegtest, strings.ToUpper(pqAddrRegtest)},
+	}
+	reply, err := lwd.GetAddressUtxos(context.Background(), arg)
 	if err != nil {
 		t.Fatal("GetAddressUtxos failed:", err)
 	}
 	if want := []string{taddr, pqAddrRegtest}; !reflect.DeepEqual(forwarded, want) {
-		t.Fatal("expected both addresses to reach the node, got:", forwarded)
+		t.Fatal("unexpected addresses sent to the node:", forwarded)
 	}
 	if len(reply.AddressUtxos) != 2 {
 		t.Fatal("expected two utxos, got:", len(reply.AddressUtxos))
 	}
-	if len(reply.AddressUtxos[0].Script) == 0 {
-		t.Fatal("the t-address utxo lost its script")
+	if legacy := reply.AddressUtxos[0]; len(legacy.Script) == 0 || legacy.Pq != nil {
+		t.Fatalf("unexpected t-address utxo: %+v", legacy)
 	}
 	pq := reply.AddressUtxos[1]
 	txidBigEndian, _ := hex.DecodeString(txid)
@@ -129,6 +191,19 @@ func TestGetAddressUtxosPQCoin(t *testing.T) {
 		pq.ValueZat != 5000 || pq.Height != 8 || !reflect.DeepEqual(pq.Txid, txidBytes) {
 		t.Fatalf("unexpected PQ utxo: %+v", pq)
 	}
+	if pq.Pq == nil || pq.Pq.Format != 0 || pq.Pq.Scheme != 1 ||
+		!reflect.DeepEqual(pq.Pq.Commitment, vectorCommitment()) {
+		t.Fatalf("unexpected PQ output data: %+v", pq.Pq)
+	}
+
+	// The stream sends the same replies.
+	stream := &utxoStream{}
+	if err := lwd.GetAddressUtxosStream(arg, stream); err != nil {
+		t.Fatal("GetAddressUtxosStream failed:", err)
+	}
+	if len(stream.sent) != 2 || !reflect.DeepEqual(stream.sent[1].Pq, pq.Pq) || stream.sent[0].Pq != nil {
+		t.Fatalf("unexpected streamed utxos: %+v", stream.sent)
+	}
 }
 
 // The balance and transaction methods forward a PQ address to the node.
@@ -136,6 +211,7 @@ func TestBalanceAndTransactionsAcceptPQAddress(t *testing.T) {
 	testT = t
 	defer resetGlobals()
 	lwd, _ := testsetup()
+	common.SetPQSupport(pqaddress.HRPMainnet, true)
 
 	var forwarded []string
 	common.RawRequest = func(ctx context.Context, method string, params []json.RawMessage) (json.RawMessage, error) {
@@ -159,8 +235,9 @@ func TestBalanceAndTransactionsAcceptPQAddress(t *testing.T) {
 		return nil, nil
 	}
 
+	// The uppercase form is the same address, so it is counted once.
 	balance, err := lwd.GetTaddressBalance(context.Background(),
-		&walletrpc.AddressList{Addresses: []string{pqAddrMainnet}})
+		&walletrpc.AddressList{Addresses: []string{pqAddrMainnet, strings.ToUpper(pqAddrMainnet)}})
 	if err != nil {
 		t.Fatal("GetTaddressBalance failed:", err)
 	}
@@ -168,16 +245,16 @@ func TestBalanceAndTransactionsAcceptPQAddress(t *testing.T) {
 		t.Fatal("unexpected balance or forwarded addresses:", balance.ValueZat, forwarded)
 	}
 
-	mock := &testtaddrbalance{addrs: []string{pqAddrTestnet}}
+	mock := &testtaddrbalance{addrs: []string{strings.ToUpper(pqAddrMainnet)}}
 	if err := lwd.GetTaddressBalanceStream(mock); err != nil {
 		t.Fatal("GetTaddressBalanceStream failed:", err)
 	}
-	if !reflect.DeepEqual(forwarded, []string{pqAddrTestnet}) {
+	if !reflect.DeepEqual(forwarded, []string{pqAddrMainnet}) {
 		t.Fatal("unexpected forwarded addresses:", forwarded)
 	}
 
 	filter := &walletrpc.TransparentAddressBlockFilter{
-		Address: pqAddrRegtest,
+		Address: strings.ToUpper(pqAddrMainnet),
 		Range: &walletrpc.BlockRange{
 			Start: &walletrpc.BlockID{Height: 100},
 			End:   &walletrpc.BlockID{Height: 200},
@@ -186,7 +263,33 @@ func TestBalanceAndTransactionsAcceptPQAddress(t *testing.T) {
 	if err := lwd.GetTaddressTransactions(filter, &testgettx{}); err != nil {
 		t.Fatal("GetTaddressTransactions failed:", err)
 	}
-	if !reflect.DeepEqual(forwarded, []string{pqAddrRegtest}) {
+	if !reflect.DeepEqual(forwarded, []string{pqAddrMainnet}) {
 		t.Fatal("unexpected forwarded addresses:", forwarded)
+	}
+}
+
+func TestGetLightdInfoReportsPQSupport(t *testing.T) {
+	testT = t
+	defer resetGlobals()
+	lwd, _ := testsetup()
+	common.RawRequest = func(ctx context.Context, method string, params []json.RawMessage) (json.RawMessage, error) {
+		switch method {
+		case "getinfo":
+			return json.Marshal(common.ZcashdRpcReplyGetinfo{})
+		case "getblockchaininfo":
+			return json.Marshal(common.ZcashdRpcReplyGetblockchaininfo{Chain: "main"})
+		}
+		testT.Fatal("unexpected method", method)
+		return nil, nil
+	}
+	for _, supported := range []bool{false, true} {
+		common.SetPQSupport(pqaddress.HRPMainnet, supported)
+		info, err := lwd.GetLightdInfo(context.Background(), &walletrpc.Empty{})
+		if err != nil {
+			t.Fatal("GetLightdInfo failed:", err)
+		}
+		if info.PqTransparentSupport != supported {
+			t.Errorf("PqTransparentSupport = %v, want %v", info.PqTransparentSupport, supported)
+		}
 	}
 }

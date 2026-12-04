@@ -337,6 +337,7 @@ func GetLightdInfo() (*walletrpc.LightdInfo, error) {
 	if DarksideEnabled {
 		vendor = "ECC DarksideWalletD"
 	}
+	_, pqSupported := PQSupport()
 	return &walletrpc.LightdInfo{
 		Version:                 Version,
 		Vendor:                  vendor,
@@ -357,6 +358,7 @@ func GetLightdInfo() (*walletrpc.LightdInfo, error) {
 		UpgradeHeight:           uint64(upgrade.ActivationHeight),
 
 		LightwalletProtocolVersion: LightwalletProtocolVersion,
+		PqTransparentSupport:       pqSupported,
 	}, nil
 }
 
