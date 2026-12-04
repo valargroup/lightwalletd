@@ -73,10 +73,16 @@ func (b *Block) GetDisplayPrevHashString() string {
 // see https://github.com/zcash/lightwalletd/issues/17#issuecomment-467110828
 const genesisTargetDifficulty = 520617983
 
-// GetHeight extracts the block height from the coinbase transaction. See
-// BIP34. Returns block height on success, or -1 on error.
+// GetHeight extracts the block height from the coinbase transaction: from
+// the coinbase bundle of a v7 coinbase transaction, and otherwise from the
+// coinbase script (see BIP34). Returns block height on success, or -1 on
+// error.
 func (b *Block) GetHeight() int {
 	if b.height != -1 {
+		return b.height
+	}
+	if len(b.vtx) > 0 && b.vtx[0].hasCoinbaseBundle {
+		b.height = int(b.vtx[0].coinbaseHeight)
 		return b.height
 	}
 	if len(b.vtx) == 0 || len(b.vtx[0].transparentInputs) == 0 {
@@ -122,7 +128,7 @@ func (b *Block) ToCompact() *walletrpc.CompactBlock {
 	// Compact representations of all transactions are now included.
 	compactBlock.Vtx = make([]*walletrpc.CompactTx, len(b.vtx))
 	for idx, tx := range b.vtx {
-		compactBlock.Vtx[idx] = tx.ToCompact(idx)
+		compactBlock.Vtx[idx] = tx.ToCompact(idx, idx == 0)
 	}
 	return compactBlock
 }
@@ -160,11 +166,17 @@ func (b *Block) ParseFromSlice(data []byte) (rest []byte, err error) {
 	if i < txCount {
 		return nil, errors.New("parsing block transactions: not enough data")
 	}
-	// GetHeight reads the coinbase's first input, which consensus requires.
+	// GetHeight reads the coinbase bundle of a v7 coinbase transaction, and
+	// the first transparent input of an earlier coinbase transaction.
+	// Consensus requires each.
 	if len(vtx) == 0 {
 		return nil, errors.New("block has no transactions")
 	}
-	if len(vtx[0].transparentInputs) == 0 {
+	if vtx[0].isZip248V7() {
+		if !vtx[0].hasCoinbaseBundle {
+			return nil, errors.New("v7 coinbase has no coinbase bundle")
+		}
+	} else if len(vtx[0].transparentInputs) == 0 {
 		return nil, errors.New("coinbase has no transparent input")
 	}
 	b.hdr = hdr
