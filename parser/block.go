@@ -166,13 +166,18 @@ func (b *Block) ParseFromSlice(data []byte) (rest []byte, err error) {
 	if i < txCount {
 		return nil, errors.New("parsing block transactions: not enough data")
 	}
-	// GetHeight reads the coinbase's first input, or its v7 coinbase bundle,
-	// one of which consensus requires.
+	// GetHeight reads the coinbase bundle of a v7 coinbase transaction, and
+	// the first transparent input of an earlier coinbase transaction.
+	// Consensus requires each.
 	if len(vtx) == 0 {
 		return nil, errors.New("block has no transactions")
 	}
-	if !vtx[0].hasCoinbaseBundle && len(vtx[0].transparentInputs) == 0 {
-		return nil, errors.New("coinbase has no transparent input or coinbase bundle")
+	if vtx[0].isZip248V7() {
+		if !vtx[0].hasCoinbaseBundle {
+			return nil, errors.New("v7 coinbase has no coinbase bundle")
+		}
+	} else if len(vtx[0].transparentInputs) == 0 {
+		return nil, errors.New("coinbase has no transparent input")
 	}
 	b.hdr = hdr
 	b.vtx = vtx

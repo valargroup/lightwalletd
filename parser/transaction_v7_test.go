@@ -602,11 +602,23 @@ func TestV7CoinbaseBlockHeight(t *testing.T) {
 }
 
 func TestV7BlockRejectsCoinbaseWithoutCoinbaseBundle(t *testing.T) {
-	raw := buildV7Tx(nil, []v7Bundle{{bundleTypeTransparent, 0, transparentEffects(nil, nil, nil, pqVectorPQOut)}}, nil)
-	blockData := append(append(minimalBlockHeader(), 0x01), raw...)
-	_, err := NewBlock().ParseFromSlice(blockData)
-	if err == nil || !strings.Contains(err.Error(), "no transparent input or coinbase bundle") {
-		t.Fatalf("got %v, want a missing-coinbase error", err)
+	// A v7 coinbase transaction needs a coinbase bundle, even when it has a
+	// transparent input. The mixed PQ vector has one transparent input.
+	mixed, _ := pqVector(t, loadV7Vectors(t), "mixed")
+	for _, tc := range []struct {
+		name string
+		raw  []byte
+	}{
+		{"PQ outputs only", buildV7Tx(nil, []v7Bundle{{bundleTypeTransparent, 0, transparentEffects(nil, nil, nil, pqVectorPQOut)}}, nil)},
+		{"transparent input", mixed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			blockData := append(append(minimalBlockHeader(), 0x01), tc.raw...)
+			_, err := NewBlock().ParseFromSlice(blockData)
+			if err == nil || !strings.Contains(err.Error(), "v7 coinbase has no coinbase bundle") {
+				t.Fatalf("got %v, want a missing-coinbase-bundle error", err)
+			}
+		})
 	}
 }
 
