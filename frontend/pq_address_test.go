@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
+	"os"
 	"reflect"
 	"strings"
 	"testing"
@@ -316,6 +317,47 @@ func TestGetLightdInfoReportsPQSupport(t *testing.T) {
 		}
 		if info.PqTransparentSupport != supported {
 			t.Errorf("PqTransparentSupport = %v, want %v", info.PqTransparentSupport, supported)
+		}
+	}
+}
+
+// Every case of Common's shared vectors: a PQ address becomes its canonical
+// string, or Unimplemented without node support; every other string is
+// InvalidArgument either way.
+func TestCheckAddressSharedVectors(t *testing.T) {
+	defer resetGlobals()
+	raw, err := os.ReadFile("../pqaddress/testdata/pq_ua_lookup_vectors.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var file struct {
+		Cases []struct {
+			Name, Network, Address, Canonical string
+			LookupEligible                    bool `json:"lookup_eligible"`
+		}
+	}
+	if err := json.Unmarshal(raw, &file); err != nil {
+		t.Fatal(err)
+	}
+	hrps := map[string]string{"main": pqaddress.HRPMainnet, "test": pqaddress.HRPTestnet, "regtest": pqaddress.HRPRegtest}
+	for _, c := range file.Cases {
+		for _, supported := range []bool{true, false} {
+			common.SetPQSupport(hrps[c.Network], supported)
+			got, err := checkAddress(c.Address)
+			switch {
+			case !c.LookupEligible:
+				if status.Code(err) != codes.InvalidArgument {
+					t.Errorf("%s/%s, support %v: %v, want InvalidArgument", c.Name, c.Network, supported, err)
+				}
+			case supported:
+				if err != nil || got != c.Canonical {
+					t.Errorf("%s/%s: %q, %v, want %q", c.Name, c.Network, got, err, c.Canonical)
+				}
+			default:
+				if status.Code(err) != codes.Unimplemented {
+					t.Errorf("%s/%s without support: %v, want Unimplemented", c.Name, c.Network, err)
+				}
+			}
 		}
 	}
 }

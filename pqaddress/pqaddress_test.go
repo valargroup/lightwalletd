@@ -215,3 +215,73 @@ func flipPaddingBit(t *testing.T, s string) string {
 	}
 	return sb.String()
 }
+
+// lookupVectors is Common's shared vector file for PQ lookup strings,
+// scripts/pq_ua_lookup_vectors.json on zakura-core/common evan/pq-address.
+type lookupVectors struct {
+	MaxLookupLength int               `json:"max_lookup_length"`
+	Probe           map[string]string `json:"probe"`
+	Cases           []struct {
+		Name           string `json:"name"`
+		Network        string `json:"network"`
+		Address        string `json:"address"`
+		LookupEligible bool   `json:"lookup_eligible"`
+		Canonical      string `json:"canonical"`
+		Format         uint8  `json:"format"`
+		Scheme         uint8  `json:"scheme"`
+		CommitmentHex  string `json:"commitment_hex"`
+	} `json:"cases"`
+}
+
+func loadLookupVectors(t *testing.T) lookupVectors {
+	raw, err := os.ReadFile("testdata/pq_ua_lookup_vectors.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var v lookupVectors
+	if err := json.Unmarshal(raw, &v); err != nil {
+		t.Fatal(err)
+	}
+	if len(v.Cases) == 0 {
+		t.Fatal("no vectors")
+	}
+	return v
+}
+
+var vectorHRP = map[string]string{"main": HRPMainnet, "test": HRPTestnet, "regtest": HRPRegtest}
+
+func TestSharedLookupVectors(t *testing.T) {
+	v := loadLookupVectors(t)
+	if v.MaxLookupLength != MaxLen {
+		t.Errorf("max_lookup_length = %d, want %d", v.MaxLookupLength, MaxLen)
+	}
+	for _, c := range v.Cases {
+		hrp, ok := vectorHRP[c.Network]
+		if !ok {
+			t.Fatalf("%s: unknown network %q", c.Name, c.Network)
+		}
+		lock, err := Parse(c.Address, hrp)
+		if !c.LookupEligible {
+			if err == nil {
+				t.Errorf("%s/%s: Parse accepted %q", c.Name, c.Network, c.Address)
+			}
+			continue
+		}
+		if err != nil {
+			t.Errorf("%s/%s: Parse(%q): %v", c.Name, c.Network, c.Address, err)
+			continue
+		}
+		if lock.Format != c.Format || lock.Scheme != c.Scheme ||
+			hex.EncodeToString(lock.Commitment[:]) != c.CommitmentHex {
+			t.Errorf("%s/%s: lock %+v", c.Name, c.Network, lock)
+		}
+		if got := Encode(hrp, lock); got != c.Canonical {
+			t.Errorf("%s/%s: canonical %q, want %q", c.Name, c.Network, got, c.Canonical)
+		}
+	}
+	for network, want := range v.Probe {
+		if got := Encode(vectorHRP[network], Lock{Format: 0, Scheme: 1}); got != want {
+			t.Errorf("probe %s = %q, want %q", network, got, want)
+		}
+	}
+}
