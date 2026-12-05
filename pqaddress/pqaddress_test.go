@@ -164,7 +164,7 @@ func TestDecodeRejects(t *testing.T) {
 		"Revision 0 u prefix":         encodeUA("u", pqItem(c)),
 		"wrong HRP in padding":        bech32mEncode("tu", f4Jumble(append(pqItem(c), hrpPadding("zu")...))),
 		"PQ plus P2PKH":               encodeUA(HRPMainnet, append(append([]byte(nil), p2pkh...), pqItem(c)...)),
-		"Orchard plus PQ":             encodeUA(HRPMainnet, append(pqItem(c), orchard...)),
+		"Orchard plus PQ":             encodeUA(HRPMainnet, append(append([]byte(nil), orchard...), pqItem(c)...)),
 		"PQ plus an unknown receiver": encodeUA(HRPMainnet, append(pqItem(c), 0x05, 2, 1, 2)),
 		"unknown receiver only":       encodeUA(HRPMainnet, append([]byte{0x05, 32}, c...)),
 		"P2PKH only":                  encodeUA(HRPMainnet, p2pkh),
@@ -225,6 +225,7 @@ type lookupVectors struct {
 		Name           string `json:"name"`
 		Network        string `json:"network"`
 		Address        string `json:"address"`
+		UAValid        bool   `json:"ua_valid"`
 		LookupEligible bool   `json:"lookup_eligible"`
 		Canonical      string `json:"canonical"`
 		Format         uint8  `json:"format"`
@@ -255,10 +256,21 @@ func TestSharedLookupVectors(t *testing.T) {
 	if v.MaxLookupLength != MaxLen {
 		t.Errorf("max_lookup_length = %d, want %d", v.MaxLookupLength, MaxLen)
 	}
+	sawMixed := false
 	for _, c := range v.Cases {
 		hrp, ok := vectorHRP[c.Network]
 		if !ok {
 			t.Fatalf("%s: unknown network %q", c.Name, c.Network)
+		}
+		valid := isValidPaymentUA(c.Address, c.Network)
+		if valid != c.UAValid {
+			t.Errorf("%s/%s: payment UA validity = %v, want %v", c.Name, c.Network, valid, c.UAValid)
+		}
+		if c.Name == "orchard_and_pq" {
+			sawMixed = true
+			if !c.UAValid || c.LookupEligible {
+				t.Fatal("orchard_and_pq must be a valid payment address and ineligible for lookup")
+			}
 		}
 		lock, err := Parse(c.Address, hrp)
 		if !c.LookupEligible {
@@ -279,9 +291,129 @@ func TestSharedLookupVectors(t *testing.T) {
 			t.Errorf("%s/%s: canonical %q, want %q", c.Name, c.Network, got, c.Canonical)
 		}
 	}
+	if !sawMixed {
+		t.Fatal("shared vectors missing orchard_and_pq")
+	}
 	for network, want := range v.Probe {
 		if got := Encode(vectorHRP[network], Lock{Format: 0, Scheme: 1}); got != want {
 			t.Errorf("probe %s = %q, want %q", network, got, want)
 		}
 	}
+}
+
+// isValidPaymentUA checks ZIP 316 payment-address validity (including the Bonsai
+// companion allowlist) independently of single-receiver PQ lookup eligibility.
+func isValidPaymentUA(s, network string) bool {
+	hrp, raw, err := bech32mDecode(s)
+	if err != nil {
+		return false
+	}
+	ti, ok := vectorHRP[network]
+	if !ok {
+		return false
+	}
+	suffix := strings.TrimPrefix(ti, "tu")
+	isR0 := hrp == "u"+suffix
+	isZU := hrp == "zu"+suffix
+	if !isR0 && !isZU && hrp != ti {
+		return false
+	}
+	if !f4LenOK(len(raw)) {
+		return false
+	}
+	raw = f4JumbleInv(raw)
+	b, pad := raw[:len(raw)-paddingLen], raw[len(raw)-paddingLen:]
+	if string(pad) != string(hrpPadding(hrp)) {
+		return false
+	}
+	prev := int64(-1)
+	var dataTypecodes []uint64
+	hasTransparent := false
+	onlyTransparent := true
+	hasP2PKH, hasP2SH, hasBonsai := false, false, false
+	for len(b) > 0 {
+		tc, n := readCompactSize(b)
+		if n == 0 {
+			return false
+		}
+		b = b[n:]
+		l, n := readCompactSize(b)
+		if n == 0 || l > uint64(len(b)-n) {
+			return false
+		}
+		b = b[n+int(l):]
+		if int64(tc) <= prev {
+			return false
+		}
+		prev = int64(tc)
+		switch {
+		case tc >= metadataMin && tc <= metadataMax:
+			if isR0 && tc >= mustUnderstand {
+				return false
+			}
+			switch tc {
+			case expiryHeight:
+				if l != 4 {
+					return false
+				}
+			case expiryTime:
+				if l != 8 {
+					return false
+				}
+			default:
+				if tc >= mustUnderstand {
+					return false
+				}
+			}
+		default:
+			dataTypecodes = append(dataTypecodes, tc)
+			switch tc {
+			case 0x00: // P2PKH
+				if l != 20 {
+					return false
+				}
+				hasP2PKH = true
+				hasTransparent = true
+			case 0x01: // P2SH
+				if l != 20 {
+					return false
+				}
+				hasP2SH = true
+				hasTransparent = true
+			case 0x02, 0x03: // Sapling, Orchard
+				if l != 43 {
+					return false
+				}
+				onlyTransparent = false
+			case pqTypecode: // Bonsai
+				if l != commitmentLen {
+					return false
+				}
+				hasBonsai = true
+				hasTransparent = true
+			default:
+				onlyTransparent = false
+			}
+		}
+	}
+	if len(dataTypecodes) == 0 {
+		return false
+	}
+	if hasP2PKH && hasP2SH {
+		return false
+	}
+	if isR0 && onlyTransparent {
+		return false
+	}
+	if isZU && hasTransparent {
+		return false
+	}
+	if hasBonsai {
+		for _, tc := range dataTypecodes {
+			if tc != pqTypecode && tc != 0x03 {
+				return false
+			}
+		}
+	}
+	return true
 }
