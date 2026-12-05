@@ -10,6 +10,7 @@ import (
 
 	"github.com/zcash/lightwalletd/hash32"
 	"github.com/zcash/lightwalletd/parser/internal/bytestring"
+	"github.com/zcash/lightwalletd/walletrpc"
 )
 
 // This file parses the ZIP 248 version 7 transaction format.
@@ -98,6 +99,17 @@ func (o *pqTxOut) ParseFromSlice(data []byte) ([]byte, error) {
 		return nil, errors.New("could not read PQ output commitment")
 	}
 	return []byte(s), nil
+}
+
+// ToCompact converts the PQ output at outpoint index `index` to compact form.
+func (o *pqTxOut) ToCompact(index uint32) *walletrpc.CompactPqTxOut {
+	return &walletrpc.CompactPqTxOut{
+		Index:      index,
+		Value:      o.Value,
+		Format:     uint32(o.Format),
+		Scheme:     uint32(o.Scheme),
+		Commitment: o.Commitment,
+	}
 }
 
 func (tx *Transaction) isZip248V7() bool {
