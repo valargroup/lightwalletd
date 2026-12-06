@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/btcsuite/btcd/btcjson"
 	dto "github.com/prometheus/client_model/go"
 	"github.com/sirupsen/logrus"
 	"github.com/zcash/lightwalletd/hash32"
@@ -241,6 +242,81 @@ func TestGetLightdInfo(t *testing.T) {
 
 	if sleepCount != 1 || sleepDuration != 15*time.Second {
 		t.Error("unexpected sleeps", sleepCount, sleepDuration)
+	}
+}
+
+// genesisStub answers GetLightdInfo's RPCs like a node on chain whose genesis
+// block hash is genesis. It counts the genesis queries in queries.
+func genesisStub(chain, genesis string, queries *int) func(context.Context, string, []json.RawMessage) (json.RawMessage, error) {
+	return func(ctx context.Context, method string, params []json.RawMessage) (json.RawMessage, error) {
+		switch method {
+		case "getinfo":
+			return json.Marshal(ZcashdRpcReplyGetinfo{})
+		case "getblockchaininfo":
+			return json.Marshal(ZcashdRpcReplyGetblockchaininfo{Chain: chain})
+		case "getblockhash":
+			*queries++
+			if len(params) != 1 || string(params[0]) != "0" {
+				testT.Fatal("getblockhash must ask for height 0, got", params)
+			}
+			if genesis == "" {
+				return nil, &btcjson.RPCError{Code: -8, Message: "Block height out of range"}
+			}
+			return json.Marshal(genesis)
+		}
+		testT.Fatal("unexpected RPC method", method)
+		return nil, nil
+	}
+}
+
+// Zebra and Zakura report Regtest as "test", like Testnet. GetLightdInfo tells
+// the two apart by the genesis block, so a Regtest wallet sees "regtest". The
+// node has no PQ address support here: the name must not depend on it.
+func TestGetLightdInfoNamesRegtestByGenesis(t *testing.T) {
+	testT = t
+	defer resetGlobals()
+	defer func() { DarksideEnabled = false }()
+	const testnetGenesisHash = "05a60a92d99d85997cce3b87616c089f6124d7342af37106edc76126334a2c38"
+	for _, tc := range []struct {
+		name, chain, genesis string
+		darkside             bool
+		want                 string
+		wantQueries          int
+	}{
+		{"mainnet", "main", "", false, "main", 0},
+		{"testnet", "test", testnetGenesisHash, false, "test", 1},
+		{"zebra or zakura regtest", "test", regtestGenesisHash, false, "regtest", 1},
+		{"zcashd regtest", "regtest", "", false, "regtest", 0},
+		// The darkside test driver sets the name, and darkside has no genesis.
+		{"darkside", "test", "", true, "test", 0},
+	} {
+		DarksideEnabled = tc.darkside
+		queries := 0
+		RawRequest = genesisStub(tc.chain, tc.genesis, &queries)
+		info, err := GetLightdInfo()
+		if err != nil {
+			t.Fatalf("%s: GetLightdInfo failed: %v", tc.name, err)
+		}
+		if info.ChainName != tc.want || queries != tc.wantQueries {
+			t.Errorf("%s: ChainName = %q after %d genesis queries, want %q after %d",
+				tc.name, info.ChainName, queries, tc.want, tc.wantQueries)
+		}
+	}
+}
+
+// A "test" node that does not return its genesis block hash fails
+// GetLightdInfo, as a failed getblockchaininfo does, instead of reporting a
+// name that may be wrong.
+func TestGetLightdInfoFailsWithoutGenesis(t *testing.T) {
+	testT = t
+	defer resetGlobals()
+	queries := 0
+	RawRequest = genesisStub("test", "", &queries)
+	if info, err := GetLightdInfo(); err == nil {
+		t.Fatalf("GetLightdInfo = %v, want the getblockhash error", info)
+	}
+	if queries != 1 {
+		t.Errorf("%d genesis queries, want 1", queries)
 	}
 }
 

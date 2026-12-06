@@ -298,6 +298,10 @@ func getBlockChainInfo(ctx context.Context) (*ZcashdRpcReplyGetblockchaininfo, e
 	return &getblockchaininfoReply, nil
 }
 
+// regtestGenesisHash is the hash of the Regtest genesis block, as getblockhash
+// returns it. zcashd, Zebra and Zakura share this block.
+const regtestGenesisHash = "029f11d80ef9765602235e1bc9727e3eb6ba20839319f761fee920d63401e327"
+
 func GetLightdInfo() (*walletrpc.LightdInfo, error) {
 	result, rpcErr := RawRequest(context.Background(), "getinfo", []json.RawMessage{})
 	if rpcErr != nil {
@@ -333,6 +337,29 @@ func GetLightdInfo() (*walletrpc.LightdInfo, error) {
 		}
 	}
 
+	// Wallets check chainName against their own network. zcashd reports
+	// Regtest as "regtest"; Zebra and Zakura report it as "test", like
+	// Testnet. The genesis block tells the two networks apart, so a "test"
+	// node with the Regtest genesis block is reported as "regtest". Startup
+	// takes the name from here too, so the cache directory, GetTreeState and
+	// the PQ address probe use the same name. In darkside mode the test
+	// driver sets the name.
+	chainName := getblockchaininfoReply.Chain
+	if chainName == "test" && !DarksideEnabled {
+		result, rpcErr = RawRequest(context.Background(), "getblockhash", []json.RawMessage{json.RawMessage("0")})
+		if rpcErr != nil {
+			return nil, rpcErr
+		}
+		var genesisHash string
+		err = json.Unmarshal(result, &genesisHash)
+		if err != nil {
+			return nil, err
+		}
+		if genesisHash == regtestGenesisHash {
+			chainName = "regtest"
+		}
+	}
+
 	vendor := "ECC LightWalletD"
 	if DarksideEnabled {
 		vendor = "ECC DarksideWalletD"
@@ -342,7 +369,7 @@ func GetLightdInfo() (*walletrpc.LightdInfo, error) {
 		Version:                 Version,
 		Vendor:                  vendor,
 		TaddrSupport:            true,
-		ChainName:               getblockchaininfoReply.Chain,
+		ChainName:               chainName,
 		SaplingActivationHeight: uint64(saplingHeight),
 		ConsensusBranchId:       getblockchaininfoReply.Consensus.Chaintip,
 		BlockHeight:             uint64(getblockchaininfoReply.Blocks),
