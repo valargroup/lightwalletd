@@ -79,6 +79,48 @@ func TestProbePQSupport(t *testing.T) {
 	}
 }
 
+// GetLightdInfo names the node's network after the PQ probe. Zakura and Zebra
+// report Regtest as "test"; the probe's Regtest prefix turns that into
+// "regtest", which is what a Regtest wallet checks before it signs.
+func TestGetLightdInfoNamesRegtestAfterProbe(t *testing.T) {
+	testT = t
+	defer resetGlobals()
+	for _, tc := range []struct {
+		name, chain, accept, want string
+	}{
+		{"mainnet", "main", pqaddress.HRPMainnet, "main"},
+		{"testnet", "test", pqaddress.HRPTestnet, "test"},
+		{"regtest as test", "test", pqaddress.HRPRegtest, "regtest"},
+		{"regtest", "regtest", pqaddress.HRPRegtest, "regtest"},
+		// Without PQ support the probe cannot tell Regtest from Testnet.
+		{"unsupported test", "test", "", "test"},
+		{"unsupported regtest", "regtest", "", "regtest"},
+	} {
+		SetPQSupport("", false)
+		var asked []string
+		probe := pqProbeStub(tc.accept, &asked)
+		RawRequest = func(ctx context.Context, method string, params []json.RawMessage) (json.RawMessage, error) {
+			switch method {
+			case "getinfo":
+				return json.Marshal(ZcashdRpcReplyGetinfo{})
+			case "getblockchaininfo":
+				return json.Marshal(ZcashdRpcReplyGetblockchaininfo{Chain: tc.chain})
+			}
+			return probe(ctx, method, params)
+		}
+		if err := ProbePQSupport(context.Background(), tc.chain); err != nil {
+			t.Fatalf("%s: ProbePQSupport failed: %v", tc.name, err)
+		}
+		info, err := GetLightdInfo()
+		if err != nil {
+			t.Fatalf("%s: GetLightdInfo failed: %v", tc.name, err)
+		}
+		if info.ChainName != tc.want {
+			t.Errorf("%s: ChainName = %q, want %q", tc.name, info.ChainName, tc.want)
+		}
+	}
+}
+
 // A transport error is not an answer, so the cached support stays.
 func TestProbePQSupportKeepsCacheOnTransportError(t *testing.T) {
 	testT = t

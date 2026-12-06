@@ -21,6 +21,7 @@ import (
 	"github.com/sirupsen/logrus"
 	"github.com/zcash/lightwalletd/hash32"
 	"github.com/zcash/lightwalletd/parser"
+	"github.com/zcash/lightwalletd/pqaddress"
 	"github.com/zcash/lightwalletd/walletrpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -337,12 +338,20 @@ func GetLightdInfo() (*walletrpc.LightdInfo, error) {
 	if DarksideEnabled {
 		vendor = "ECC DarksideWalletD"
 	}
-	_, pqSupported := PQSupport()
+	pqHRP, pqSupported := PQSupport()
+	// Wallets refuse to sign unless chainName names their network. Zakura and
+	// Zebra report Regtest as "test", so lightwalletd reports "regtest" for a
+	// "test" node that the PQ probe found on Regtest: the node accepted a
+	// Regtest PQ address. A Regtest node without PQ support stays "test".
+	chainName := getblockchaininfoReply.Chain
+	if chainName == "test" && pqSupported && pqHRP == pqaddress.HRPRegtest {
+		chainName = "regtest"
+	}
 	return &walletrpc.LightdInfo{
 		Version:                 Version,
 		Vendor:                  vendor,
 		TaddrSupport:            true,
-		ChainName:               getblockchaininfoReply.Chain,
+		ChainName:               chainName,
 		SaplingActivationHeight: uint64(saplingHeight),
 		ConsensusBranchId:       getblockchaininfoReply.Consensus.Chaintip,
 		BlockHeight:             uint64(getblockchaininfoReply.Blocks),
