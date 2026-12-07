@@ -1508,3 +1508,68 @@ func TestZip248RejectsPlaceholderVersionGroupID(t *testing.T) {
 		t.Fatalf("block with group 0xFFFFFFF7: %v, want unknown transaction format", err)
 	}
 }
+
+// The compact-fee family: indexer-testing-16 and indexer-testing-17.
+
+// v7FeeTx returns a non-coinbase v7 transaction whose fee bundle (type 5)
+// has delta feeDelta; its transparent bundle balances it.
+func v7FeeTx(feeDelta int64) []byte {
+	return buildV7Tx(v7TestBranchID,
+		[]v7TestDelta{{bundleTypeTransparent, 0, -feeDelta}, {bundleTypeFee, 0, feeDelta}},
+		[]v7TestBundle{{bundleTypeTransparent, 0, v7TransparentEffects(v7SampleIn, v7SampleOut, v7SampleLockTime)}},
+		[]v7TestBundle{{bundleTypeTransparent, 0, v7SampleAuth}})
+}
+
+// indexer-testing-16: compact_formats.proto defines the fee of a
+// non-coinbase v7 transaction as its negated fee delta, and a coinbase pays
+// no fee.
+func TestZip248V7CompactFeeIsNegatedFeeDelta(t *testing.T) {
+	for _, fee := range []int64{1, 10_000, 4_294_967_295} {
+		tx := parseV7Tx(t, v7FeeTx(-fee))
+		for _, index := range []int{0, 1} {
+			if got := tx.ToCompact(index).Fee; got != uint32(fee) {
+				t.Errorf("fee delta %d at index %d: compact Fee = %d, want %d", -fee, index, got, fee)
+			}
+		}
+	}
+	// A PQ-only spend has no legacy input, and its fee is still the delta.
+	pqSpend := buildV7Tx(v7TestBranchID,
+		[]v7TestDelta{{bundleTypeTransparent, 0, 2_500}, {bundleTypeFee, 0, -2_500}},
+		[]v7TestBundle{{bundleTypeTransparent, 0, v7TransparentEffectsWithPQ(nil, nil, v7SamplePQIn, v7SamplePQOut, v7SampleLockTime)}},
+		[]v7TestBundle{{bundleTypeTransparent, 0, v7SampleAuth}})
+	if got := parseV7Tx(t, pqSpend).ToCompact(1).Fee; got != 2_500 {
+		t.Errorf("PQ-only spend: compact Fee = %d, want 2500", got)
+	}
+	// The coinbase's fee delta is the fees the block collects.
+	const fees = 30_000
+	coinbase := buildV7Tx(v7TestBranchID,
+		[]v7TestDelta{
+			{bundleTypeTransparent, 0, -int64(v7SampleSubsidy) - fees},
+			{bundleTypeCoinbase, 0, int64(v7SampleSubsidy)},
+			{bundleTypeFee, 0, fees},
+		},
+		[]v7TestBundle{
+			{bundleTypeTransparent, 0, v7TransparentEffects(nil, v7SampleOut[:1], 0)},
+			{bundleTypeCoinbase, 0, v7CoinbaseEffects(v7SampleHeight, v7SampleSubsidy, nil, nil, nil, nil)},
+		}, nil)
+	if got := parseV7Tx(t, coinbase).ToCompact(0).Fee; got != 0 {
+		t.Errorf("coinbase: compact Fee = %d, want unset", got)
+	}
+}
+
+// indexer-testing-17: the fee field is a uint32 that is "present if server
+// can provide", and a ZIP 248 delta is an int64. A fee above 2^32 - 1 or a
+// fee delta that is not negative leaves Fee unset; it never truncates or
+// wraps.
+func TestZip248V7CompactFeeOutOfRangeIsUnset(t *testing.T) {
+	for _, delta := range []int64{
+		-(1 << 32) - 7,     // truncates to 7
+		-(1 << 40) - 1_000, // truncates to 1000
+		-math.MaxInt64,     // truncates to 2^32 - 1
+		100,                // a positive delta wraps to 2^32 - 100
+	} {
+		if got := parseV7Tx(t, v7FeeTx(delta)).ToCompact(1).Fee; got != 0 {
+			t.Errorf("fee delta %d: compact Fee = %d, want unset", delta, got)
+		}
+	}
+}
