@@ -6,10 +6,12 @@ package pqaddress
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"os"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -104,18 +106,23 @@ func TestEncodeDecodeRoundTrip(t *testing.T) {
 	}
 }
 
-// Expiry and unknown SHOULD-understand items are accepted, and the lock is
-// the same as for the canonical string.
-func TestDecodeIgnoresAllowedMetadata(t *testing.T) {
-	lock := vectorLock()
-	c := lock.Commitment[:]
-	for name, items := range map[string][]byte{
+// allowedMetadataItems returns the raw items of PQ addresses for commitment c
+// that carry metadata a lookup must ignore.
+func allowedMetadataItems(c []byte) map[string][]byte {
+	return map[string][]byte{
 		"expiry height":          append(pqItem(c), 0xE0, 4, 1, 2, 3, 4),
 		"expiry time":            append(pqItem(c), 0xE1, 8, 1, 2, 3, 4, 5, 6, 7, 8),
 		"both expiries":          append(append(pqItem(c), 0xE0, 4, 1, 2, 3, 4), 0xE1, 8, 1, 2, 3, 4, 5, 6, 7, 8),
 		"SHOULD-understand item": append(pqItem(c), 0xC3, 2, 9, 9),
 		"SHOULD then expiry":     append(append(pqItem(c), 0xD0, 0), 0xE0, 4, 1, 2, 3, 4),
-	} {
+	}
+}
+
+// Expiry and unknown SHOULD-understand items are accepted, and the lock is
+// the same as for the canonical string.
+func TestDecodeIgnoresAllowedMetadata(t *testing.T) {
+	lock := vectorLock()
+	for name, items := range allowedMetadataItems(lock.Commitment[:]) {
 		s := encodeUA(HRPMainnet, items)
 		hrp, got, err := Decode(s)
 		if err != nil || hrp != HRPMainnet || got != lock {
@@ -127,7 +134,9 @@ func TestDecodeIgnoresAllowedMetadata(t *testing.T) {
 	}
 }
 
-func TestDecodeRejects(t *testing.T) {
+// decodeRejectCases returns strings that are not valid PQ addresses, keyed by
+// the rule each one breaks.
+func decodeRejectCases(t *testing.T) map[string]string {
 	lock := vectorLock()
 	c := lock.Commitment[:]
 	good := Encode(HRPMainnet, vectorLock())
@@ -154,7 +163,7 @@ func TestDecodeRejects(t *testing.T) {
 	withExpiry := encodeUA(HRPMainnet, append(pqItem(c), 0xE0, 4, 1, 2, 3, 4))
 	nonZeroPad := flipPaddingBit(t, withExpiry)
 
-	cases := map[string]string{
+	return map[string]string{
 		"mixed case":                  "tu1" + strings.ToUpper(data[:1]) + data[1:],
 		"bad checksum":                good[:len(good)-1] + string(charset[(strings.IndexByte(charset, good[len(good)-1])+1)%32]),
 		"plain Bech32 checksum":       bech32.String(),
@@ -186,7 +195,10 @@ func TestDecodeRejects(t *testing.T) {
 		"truncated item":              encodeUA(HRPMainnet, append(pqItem(c), 0xC3, 9, 1)),
 		"too short for F4Jumble":      bech32mEncode("tu", make([]byte, 37)),
 	}
-	for name, s := range cases {
+}
+
+func TestDecodeRejects(t *testing.T) {
+	for name, s := range decodeRejectCases(t) {
 		if _, _, err := Decode(s); !errors.Is(err, ErrInvalid) {
 			t.Errorf("%s: Decode(%q) = %v, want ErrInvalid", name, s, err)
 		}
@@ -419,4 +431,349 @@ func isValidPaymentUA(s, network string) bool {
 		}
 	}
 	return true
+}
+
+// The address-conformance family: indexer-testing-1 to indexer-testing-5.
+
+var allHRPs = []string{HRPMainnet, HRPTestnet, HRPRegtest}
+
+// bip350Charset is the Bech32 data-part alphabet of BIP 173 and BIP 350.
+const bip350Charset = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
+
+// sharedCanonical returns the canonical string of the eligible shared vector
+// case name on each network, keyed by human-readable part.
+func sharedCanonical(t *testing.T, v lookupVectors, name string) map[string]string {
+	t.Helper()
+	out := map[string]string{}
+	for _, c := range v.Cases {
+		if c.Name == name && c.LookupEligible {
+			out[vectorHRP[c.Network]] = c.Canonical
+		}
+	}
+	if len(out) != len(allHRPs) {
+		t.Fatalf("shared vectors hold %s on %d networks, want %d", name, len(out), len(allHRPs))
+	}
+	return out
+}
+
+// indexer-testing-1: the Bech32m checksum (BIP 350) detects every
+// substitution of one character in a string shorter than 1,023 characters,
+// so each substituted canonical address must fail with ErrInvalid.
+func TestDecodeRejectsEverySingleSubstitution(t *testing.T) {
+	tried := 0
+	for hrp, s := range sharedCanonical(t, loadLookupVectors(t), "pq_only") {
+		// Paired control: the unchanged string decodes on its network.
+		if got, _, err := Decode(s); err != nil || got != hrp {
+			t.Fatalf("control: Decode(%q) = %q, %v", s, got, err)
+		}
+		dataStart := len(hrp) + 1
+		if s[:dataStart] != hrp+"1" {
+			t.Fatalf("%q does not start with %q", s, hrp+"1")
+		}
+		for i := dataStart; i < len(s); i++ {
+			for _, c := range []byte(bip350Charset) {
+				if c == s[i] {
+					continue
+				}
+				mutated := s[:i] + string(c) + s[i+1:]
+				tried++
+				if _, _, err := Decode(mutated); !errors.Is(err, ErrInvalid) {
+					t.Errorf("Decode(%q) (position %d) = %v, want ErrInvalid", mutated, i, err)
+				}
+			}
+		}
+	}
+	// Each canonical string has 88 data characters (91, 95 and 98 characters
+	// in all), and each character has 31 substitutes.
+	if tried != 3*88*31 {
+		t.Fatalf("tried %d substitutions, want %d", tried, 3*88*31)
+	}
+}
+
+// checkAcceptedAddress applies the laws of indexer-testing-2 to a string that
+// Decode accepts.
+func checkAcceptedAddress(t *testing.T, s string) {
+	t.Helper()
+	hrp, lock, err := Decode(s)
+	if err != nil {
+		t.Errorf("Decode(%q): %v", s, err)
+		return
+	}
+	// BIP 350 case rule: one case only, and both cases name one lock.
+	lower, upper := strings.ToLower(s), strings.ToUpper(s)
+	if s != lower && s != upper {
+		t.Errorf("Decode accepted mixed-case %q", s)
+	}
+	for _, variant := range []string{lower, upper} {
+		if vh, vl, verr := Decode(variant); verr != nil || vh != hrp || vl != lock {
+			t.Errorf("Decode(%q) = %q, %+v, %v; want %q, %+v", variant, vh, vl, verr, hrp, lock)
+		}
+	}
+	if i := strings.IndexAny(lower[len(hrp)+1:], "acdefghjklmnpqrstuvwxyz"); i >= 0 {
+		i += len(hrp) + 1
+		mixed := lower[:i] + strings.ToUpper(lower[i:i+1]) + lower[i+1:]
+		if _, _, err := Decode(mixed); !errors.Is(err, ErrInvalid) {
+			t.Errorf("Decode(%q) = %v, want ErrInvalid for mixed case", mixed, err)
+		}
+	}
+	if got, err := Parse(s, hrp); err != nil || got != lock {
+		t.Errorf("Parse(%q, %q) = %+v, %v; want %+v", s, hrp, got, err, lock)
+	}
+	for _, other := range allHRPs {
+		if other == hrp {
+			continue
+		}
+		got, err := Parse(s, other)
+		var wrong *WrongNetworkError
+		if !errors.As(err, &wrong) || wrong.HRP != hrp || wrong.Want != other || got != (Lock{}) {
+			t.Errorf("Parse(%q, %q) = %+v, %v; want *WrongNetworkError{%q, %q}", s, other, got, err, hrp, other)
+		}
+	}
+	canon := Encode(hrp, lock)
+	if canon != strings.ToLower(canon) || len(canon) > MaxLen {
+		t.Errorf("Encode(%q, %+v) = %q (%d characters), want lowercase of at most %d", hrp, lock, canon, len(canon), MaxLen)
+	}
+	ch, cl, cerr := Decode(canon)
+	if cerr != nil || ch != hrp || cl != lock {
+		t.Errorf("Decode(Encode) of %q = %q, %+v, %v", canon, ch, cl, cerr)
+		return
+	}
+	if again := Encode(ch, cl); again != canon {
+		t.Errorf("Encode is not a fixed point: %q, then %q", canon, again)
+	}
+}
+
+// indexer-testing-2: every accepted string obeys the round-trip, case and
+// network laws.
+func TestAcceptedAddressLaws(t *testing.T) {
+	eligible := 0
+	for _, c := range loadLookupVectors(t).Cases {
+		if c.LookupEligible {
+			checkAcceptedAddress(t, c.Address)
+			eligible++
+		}
+	}
+	if eligible == 0 {
+		t.Fatal("the shared vectors hold no eligible case")
+	}
+	lock := vectorLock()
+	for _, hrp := range allHRPs {
+		for _, items := range allowedMetadataItems(lock.Commitment[:]) {
+			s := encodeUA(hrp, items)
+			checkAcceptedAddress(t, s)
+			checkAcceptedAddress(t, strings.ToUpper(s))
+		}
+	}
+}
+
+// checkRejectedAddress applies indexer-testing-3 to a string that Decode
+// rejects: Parse rejects it on every network with ErrInvalid.
+func checkRejectedAddress(t *testing.T, s string) {
+	t.Helper()
+	for _, hrp := range allHRPs {
+		lock, err := Parse(s, hrp)
+		var wrong *WrongNetworkError
+		if !errors.Is(err, ErrInvalid) || errors.As(err, &wrong) || lock != (Lock{}) {
+			t.Errorf("Parse(%q, %q) = %+v, %v; want ErrInvalid and no lock", s, hrp, lock, err)
+		}
+	}
+}
+
+// pqAddressFuzzCorpus is the exported corpus of the deferred Go fuzz target
+// FuzzPqAddressParse.
+var pqAddressFuzzCorpus = []string{
+	"2000000001000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+	"0A0A0A0A0A0A0A0A0A0A0A0A0A0A0A0A0A0A0A0A0A0A0A0A0A0A0A0A0A0A0A0A",
+	"A}}}}}}}}}}}}}}}a",
+	"0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000A",
+	"100000000000000000000000000001000000",
+	"bcs91y23l95gy001y208f5xdubxxhfjcfaaaaaA",
+	"2000000000000000 0000000000000000",
+	"aaaaaaaaAaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+	"000000000000100000000000000000000",
+	"2000000000000000000000000000000000000000000000000000000000001000000",
+	"0100000B",
+	"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaAaaaaaaaa",
+	"10000000000000000000000000000000000000000000000000000000000001000000",
+	"TUTEST1T608S4T9QZR0A06WDFGS0Z98FN6D25XTS7M43DW0DUR6H8NPWTXJGTTQ5KAZ9RJHSMW5MM39V5X3MTVQMW5MM3FX",
+	"000000000000000000000000000000000000000000A000a0000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+	"A|||a",
+	"aaaaaaaaaa0aaaaa0aa0aa0a0aAaaaaaa0aaaa0aaaaaaaa0aaa0aaaa0aa0aaa0aaaaaa0aa0a0aaaa",
+	"0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+	"0a0a0a0a0a0a0a0a0aAa0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a",
+	"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+	"001000000000000000000000b00000000",
+	"Aa",
+	"000000000a00a0a0a0a0a0a00000a000a0a00a0a0a0a0aAa",
+	"0",
+	"aaaaaaaaAaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+	"200000000000000 00000000000000000",
+	"tute2t1g8l0pmrpc2d[[[[dzcvd2)xal7",
+	"aaaaaaaaAaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+	"0A0A0A0A0A0A0A0A",
+	"00100000000",
+	"AA",
+	"0a0a0a0a0aAa0a0a0a0a0a0a0a0a0a0a",
+	"0000000000000000000000000000000000000000000000A00000000000000000000000000000000000000000000000000000000000000000000000000000000a",
+	"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+	"A|||||||a",
+	"0a0000A0000000000000000000000000000000000000000000000000000000000",
+	"BAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAaAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+	"7al\"(yybwAy'A$qZcA8b980z.\"s6)Xx$9",
+	"1000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+	"aaaaaaaaAaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+	"{aA",
+	"aaaaa000aaaa0aa0A0aaaa0aaaaaaaaa0a000aa0aaaaaaaaaaaaaaaa0aaaaa0000a0aaa00a0aaa00aaa00a0aaaaaaa0a",
+	"000000000000000000000000000000000000000000000000000000000000A000000a",
+	"2u1yw6xp0s309relwhm44njehv34x6e5d00",
+	"20100000000000000000000000000000000000000000000000000000000000000000000000",
+	"000000000001000000000000000000000",
+	"01000000000000000000000000000000B",
+	"A",
+	"00100000000000000000000b000000000",
+	"000000000000000000000000000000000000000000A00000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+	"a0000A00",
+	"20000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000010000000000",
+}
+
+// indexer-testing-3: a string Decode rejects is rejected by Parse on every
+// network with the same error class.
+func TestRejectedAddressesStayInvalidOnEveryNetwork(t *testing.T) {
+	for name, s := range decodeRejectCases(t) {
+		if _, _, err := Decode(s); !errors.Is(err, ErrInvalid) {
+			t.Errorf("%s: Decode(%q) = %v, want ErrInvalid", name, s, err)
+			continue
+		}
+		checkRejectedAddress(t, s)
+	}
+	for _, c := range loadLookupVectors(t).Cases {
+		if c.LookupEligible {
+			continue
+		}
+		if _, _, err := Decode(c.Address); err == nil {
+			// A valid address of another network is an accepted string.
+			checkAcceptedAddress(t, c.Address)
+			continue
+		}
+		checkRejectedAddress(t, c.Address)
+	}
+	if len(pqAddressFuzzCorpus) != 52 {
+		t.Fatalf("fuzz corpus holds %d strings, want 52", len(pqAddressFuzzCorpus))
+	}
+	rejected := 0
+	for _, s := range pqAddressFuzzCorpus {
+		if _, _, err := Decode(s); err == nil {
+			checkAcceptedAddress(t, s)
+			continue
+		}
+		checkRejectedAddress(t, s)
+		rejected++
+	}
+	// One corpus string is an uppercase Testnet address with a damaged
+	// checksum tail, which fails an independent BIP 350 check. No other
+	// corpus string starts with a PQ human-readable part.
+	if rejected != len(pqAddressFuzzCorpus) {
+		t.Errorf("Decode accepted %d of %d fuzz corpus strings, want 0", len(pqAddressFuzzCorpus)-rejected, len(pqAddressFuzzCorpus))
+	}
+}
+
+type encodeResult struct {
+	s        string
+	err      error
+	hasErr   bool // Encode returns an error value
+	panicked any
+}
+
+// callEncode calls Encode through reflection, so this file compiles against
+// both func(string, Lock) string and func(string, Lock) (string, error).
+func callEncode(hrp string, lock Lock) (r encodeResult) {
+	defer func() { r.panicked = recover() }()
+	out := reflect.ValueOf(Encode).Call([]reflect.Value{reflect.ValueOf(hrp), reflect.ValueOf(lock)})
+	r.s = out[0].String()
+	if len(out) == 2 {
+		r.hasErr = true
+		if e, ok := out[1].Interface().(error); ok {
+			r.err = e
+		}
+	}
+	return r
+}
+
+// indexer-testing-4: typecode 0x04 carries format 0 only, so no PQ address
+// exists for another format. Encode reports that as an error, not a panic,
+// and encodes format 0 with every scheme byte.
+func TestEncodeReturnsErrorForUndefinedFormat(t *testing.T) {
+	errorType := reflect.TypeOf((*error)(nil)).Elem()
+	if typ := reflect.TypeOf(Encode); typ.NumOut() != 2 || typ.Out(1) != errorType {
+		t.Errorf("Encode has type %v, want func(string, Lock) (string, error)", typ)
+	}
+	for _, format := range []uint8{1, 2, 0xFF} {
+		lock := vectorLock()
+		lock.Format = format
+		r := callEncode(HRPMainnet, lock)
+		if r.panicked != nil {
+			t.Errorf("Encode(format %d) panicked: %v", format, r.panicked)
+			continue
+		}
+		if !r.hasErr || r.err == nil {
+			t.Errorf("Encode(format %d) = %q with no error", format, r.s)
+		}
+	}
+	for scheme := 0; scheme < 256; scheme++ {
+		lock := vectorLock()
+		lock.Scheme = uint8(scheme)
+		for _, hrp := range allHRPs {
+			r := callEncode(hrp, lock)
+			if r.panicked != nil || r.err != nil {
+				t.Errorf("Encode(%q, scheme %d) = %v, panic %v", hrp, scheme, r.err, r.panicked)
+				continue
+			}
+			if gotHRP, got, err := Decode(r.s); err != nil || gotHRP != hrp || got != lock || r.s != strings.ToLower(r.s) {
+				t.Errorf("Decode(Encode(%q, scheme %d)) = %q, %+v, %v", hrp, scheme, gotHRP, got, err)
+			}
+		}
+	}
+}
+
+// indexer-testing-5: testdata/SHA256SUMS names the Common commit the lookup
+// vectors come from and pins the file's SHA-256. A resync from Common updates
+// both lines.
+func TestLookupVectorsMatchPinnedCommonFile(t *testing.T) {
+	const (
+		vectorFile = "pq_ua_lookup_vectors.json"
+		commonPath = "crates/zcash_address/src/kind/unified/pq_ua_lookup_vectors.json"
+	)
+	sums, err := os.ReadFile("testdata/SHA256SUMS")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var source []string
+	pinned := map[string]string{}
+	for _, line := range strings.Split(strings.TrimSpace(string(sums)), "\n") {
+		if rest, ok := strings.CutPrefix(line, "# source: "); ok {
+			source = strings.Fields(rest)
+			continue
+		}
+		if strings.HasPrefix(line, "#") {
+			continue
+		}
+		sum, name, ok := strings.Cut(line, "  ")
+		if !ok {
+			t.Fatalf("malformed SHA256SUMS line %q", line)
+		}
+		pinned[name] = sum
+	}
+	if len(source) != 3 || source[0] != "zakura-core/common" || source[2] != commonPath {
+		t.Errorf("source line %q, want \"zakura-core/common <commit> %s\"", source, commonPath)
+	} else if commit, err := hex.DecodeString(source[1]); err != nil || len(commit) != 20 {
+		t.Errorf("source commit %q is not a full commit hash", source[1])
+	}
+	data, err := os.ReadFile("testdata/" + vectorFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(data)
+	if got, want := hex.EncodeToString(sum[:]), pinned[vectorFile]; got != want {
+		t.Errorf("SHA-256 of %s = %s, SHA256SUMS records %q", vectorFile, got, want)
+	}
 }
