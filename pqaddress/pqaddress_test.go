@@ -777,3 +777,25 @@ func TestLookupVectorsMatchPinnedCommonFile(t *testing.T) {
 		t.Errorf("SHA-256 of %s = %s, SHA256SUMS records %q", vectorFile, got, want)
 	}
 }
+
+// vector-testing-28 (lightwalletd part): the lookup vectors in testdata are
+// Common's file byte for byte. The pinned digest is the SHA-256 of
+// crates/zcash_address/src/kind/unified/pq_ua_lookup_vectors.json at
+// zakura-core/common 28a1c5ae5da427c5a674859481df64b29e44b42b (git blob
+// 0862009a3bee81bc7e6bf6de302730851b6ac635), computed from Common's tree, not
+// from this copy. Unlike SHA256SUMS, a resync of testdata does not update it:
+// moving to another Common revision means re-pinning both constants here.
+func TestLookupVectorsEqualCommonAtPinnedRevision(t *testing.T) {
+	const (
+		commonRevision = "28a1c5ae5da427c5a674859481df64b29e44b42b"
+		commonSHA256   = "a231c16a0f22dfaaf3fc8d0c845d2dbfd3c9b4c37bd619cb8013c468b269c793"
+	)
+	data, err := os.ReadFile("testdata/pq_ua_lookup_vectors.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(data)
+	if got := hex.EncodeToString(sum[:]); got != commonSHA256 {
+		t.Errorf("SHA-256 of testdata/pq_ua_lookup_vectors.json = %s, Common %s has %s", got, commonRevision[:9], commonSHA256)
+	}
+}
