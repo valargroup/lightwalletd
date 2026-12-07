@@ -5,6 +5,7 @@ package parser
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
@@ -1445,5 +1446,65 @@ func TestZip248V7KeepsUndefinedPQPairsRaw(t *testing.T) {
 		if got.Format != uint32(pair[0]) || got.Scheme != uint32(pair[1]) || got.Value != 777 || !bytes.Equal(got.Commitment, commitment) {
 			t.Errorf("pair %v: compact output format %d, scheme %d, value %d", pair, got.Format, got.Scheme, got.Value)
 		}
+	}
+}
+
+// The version-group-id family: indexer-testing-12 and indexer-testing-13.
+
+// indexer-testing-12: the ZIP 248 version group ID is the first four bytes of
+// SHA-256("zip248"), read big-endian (zcash/zips#1519 proposes it). The wire
+// carries it little-endian.
+func TestZip248VersionGroupIDIsDerivedFromItsName(t *testing.T) {
+	sum := sha256.Sum256([]byte("zip248"))
+	derived := binary.BigEndian.Uint32(sum[:4])
+	if derived != 0x8787A320 {
+		t.Errorf("SHA-256(\"zip248\") starts 0x%08X, hand value 0x8787A320", derived)
+	}
+	if ZIP248_VERSION_GROUP_ID != derived {
+		t.Errorf("ZIP248_VERSION_GROUP_ID = 0x%08X, want 0x%08X", ZIP248_VERSION_GROUP_ID, derived)
+	}
+	header := []byte{0x07, 0x00, 0x00, 0x80, 0x20, 0xa3, 0x87, 0x87}
+	built := buildV7Tx(v7TestBranchID, nil, []v7TestBundle{{bundleTypeTransparent, 0, v7TransparentEffects(nil, v7SampleOut, 0)}}, nil)
+	if !bytes.Equal(built[:8], header) {
+		t.Errorf("v7 header bytes %x, want %x", built[:8], header)
+	}
+	parseV7Tx(t, built)
+	for _, c := range v7PropertyCorpus(t) {
+		if !bytes.Equal(c.raw[:8], header) {
+			t.Errorf("%s: header bytes %x, want %x", c.name, c.raw[:8], header)
+		}
+	}
+}
+
+// indexer-testing-13: one assigned group ID (D-10). The private placeholder
+// 0xFFFFFFF7 that Common and Zakura write today is not it, so a transaction
+// or block that carries it is rejected.
+func TestZip248RejectsPlaceholderVersionGroupID(t *testing.T) {
+	placeholder := []byte{0xf7, 0xff, 0xff, 0xff}
+	coinbase := buildV7Tx(v7TestBranchID,
+		[]v7TestDelta{{bundleTypeTransparent, 0, -400}, {bundleTypeCoinbase, 0, 400}},
+		[]v7TestBundle{
+			{bundleTypeTransparent, 0, v7TransparentEffectsWithPQ(nil, nil, nil, v7SamplePQOut[:1], 0)},
+			{bundleTypeCoinbase, 0, v7CoinbaseEffects(v7SampleHeight, v7SampleSubsidy, nil, nil, nil, nil)},
+		}, nil)
+	withPlaceholder := func(raw []byte) []byte {
+		out := append([]byte{}, raw...)
+		copy(out[4:8], placeholder)
+		return out
+	}
+	block := func(tx []byte) []byte { return append(append(minimalBlockHeader(), 0x01), tx...) }
+
+	// Paired controls: the assigned ID parses as a transaction and a block.
+	parseV7Tx(t, coinbase)
+	if _, err := NewBlock().ParseFromSlice(block(coinbase)); err != nil {
+		t.Fatalf("control block: %v", err)
+	}
+
+	for _, c := range v7PropertyCorpus(t) {
+		expectV7Error(t, withPlaceholder(c.raw), "unknown transaction format")
+	}
+	_, err := NewBlock().ParseFromSlice(block(withPlaceholder(coinbase)))
+	if err == nil || !strings.Contains(err.Error(), "unknown transaction format") {
+		t.Fatalf("block with group 0xFFFFFFF7: %v, want unknown transaction format", err)
 	}
 }
