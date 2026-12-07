@@ -4,14 +4,20 @@
 package common
 
 import (
+	"bytes"
+	"context"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/zcash/lightwalletd/hash32"
 	"github.com/zcash/lightwalletd/parser"
 	"github.com/zcash/lightwalletd/walletrpc"
+	"google.golang.org/protobuf/proto"
 )
 
 var compacts []*walletrpc.CompactBlock
@@ -195,5 +201,146 @@ func fillCache(t *testing.T) {
 		if int(b.Height) != 289460+i {
 			t.Fatal("unexpected block contents")
 		}
+	}
+}
+
+// The compact-cache family: indexer-testing-20.
+
+// pqCoinbaseBlock encodes a block with a 141-byte header (version 4, an
+// empty Equihash solution) and one v7 coinbase at height that pays
+// pqOutputs PQ outputs of value 400 + j.
+func pqCoinbaseBlock(height uint32, pqOutputs int) []byte {
+	transparent := []byte{0x00, 0x00, 0x00, byte(pqOutputs)} // no inputs or legacy outputs
+	for j := 0; j < pqOutputs; j++ {
+		transparent = binary.LittleEndian.AppendUint64(transparent, uint64(400+j))
+		transparent = append(transparent, 0x00, 0x01) // format 0, scheme 1
+		transparent = append(transparent, bytes.Repeat([]byte{byte(0x11 + j)}, 32)...)
+	}
+	coinbase := binary.LittleEndian.AppendUint32(nil, height)
+	coinbase = binary.LittleEndian.AppendUint64(coinbase, 156_250_000)
+	coinbase = append(coinbase, 0x00, 0x00, 0x00) // lockbox deposits, coinbaseData, miner signals
+	tx := []byte{
+		0x07, 0x00, 0x00, 0x80, // fOverwintered | version 7
+		0x20, 0xa3, 0x87, 0x87, // nVersionGroupId 0x8787A320
+		0xfe, 0xff, 0xff, 0xff, // nConsensusBranchId
+		0x64, 0x00, 0x00, 0x00, // nExpiryHeight
+		0x00, // mValuePoolDeltas
+	}
+	if pqOutputs == 0 {
+		// ZIP 248 omits an empty transparent bundle.
+		tx = append(tx, 0x01)
+	} else {
+		tx = append(tx, 0x02)
+		tx = append(append(tx, 0x00, 0x00, byte(len(transparent))), transparent...)
+	}
+	tx = append(append(tx, 0x01, 0x00, byte(len(coinbase))), coinbase...)
+	tx = append(tx, 0x00) // mAuthBundles
+	header := make([]byte, 141)
+	header[0] = 0x04
+	return append(append(header, 0x01), tx...)
+}
+
+// indexer-testing-20: the cache is transparent, so Get(h) must equal the
+// running build's projection of the node's block h. A cache that an older
+// build wrote holds compact blocks without PqVout (the build of
+// zcash/lightwalletd#648 used the same file layout and no PQ fields); the
+// current build must derive the PQ outputs again or refetch, never serve
+// the stale entry.
+func TestCacheDoesNotServeAnOlderProjection(t *testing.T) {
+	defer resetGlobals()
+	const chain = "regtest"
+	raw := map[int][]byte{0: pqCoinbaseBlock(0, 0), 1: pqCoinbaseBlock(1, 2)}
+	RawRequest = func(_ context.Context, method string, params []json.RawMessage) (json.RawMessage, error) {
+		if method != "getblock" || len(params) != 2 {
+			return nil, fmt.Errorf("unexpected request %s %s", method, params)
+		}
+		var id string
+		if err := json.Unmarshal(params[0], &id); err != nil {
+			return nil, err
+		}
+		if string(params[1]) == "1" {
+			var height int
+			if _, err := fmt.Sscan(id, &height); err != nil || raw[height] == nil {
+				return nil, fmt.Errorf("-8: no block %q", id)
+			}
+			return json.Marshal(map[string]any{
+				"hash": fmt.Sprintf("%064x", height+1),
+				"tx":   []string{fmt.Sprintf("%064x", 0xab00+height)},
+			})
+		}
+		var height int
+		if _, err := fmt.Sscanf(id, "%x", &height); err != nil || raw[height-1] == nil {
+			return nil, fmt.Errorf("no block hash %q", id)
+		}
+		return json.Marshal(hex.EncodeToString(raw[height-1]))
+	}
+	fresh := map[int]*walletrpc.CompactBlock{}
+	for height := range raw {
+		b, err := getBlockFromRPC(context.Background(), height)
+		if err != nil || b == nil {
+			t.Fatalf("height %d: %v", height, err)
+		}
+		fresh[height] = b
+	}
+	if n := len(fresh[1].Vtx[0].PqVout); n != 2 {
+		t.Fatalf("the running build projects %d PQ outputs at height 1, want 2", n)
+	}
+
+	// Write the cache files as the older build did: the same layout, and
+	// compact blocks without PQ fields.
+	writeCache := func(dir string, blocks map[int]*walletrpc.CompactBlock) {
+		t.Helper()
+		lengthsName, blocksName := DbFileNames(dir, chain)
+		if err := os.MkdirAll(filepath.Dir(lengthsName), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		var lengths, data []byte
+		for height := 0; height < len(blocks); height++ {
+			b, err := proto.Marshal(blocks[height])
+			if err != nil {
+				t.Fatal(err)
+			}
+			lengths = binary.LittleEndian.AppendUint32(lengths, uint32(len(b)))
+			data = append(append(data, checksum(height, b)...), b...)
+		}
+		if err := os.WriteFile(lengthsName, lengths, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(blocksName, data, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	stale := map[int]*walletrpc.CompactBlock{}
+	for height, b := range fresh {
+		old := proto.Clone(b).(*walletrpc.CompactBlock)
+		for _, tx := range old.Vtx {
+			tx.PqVin, tx.PqVout = nil, nil
+		}
+		stale[height] = old
+	}
+
+	for _, tc := range []struct {
+		name   string
+		blocks map[int]*walletrpc.CompactBlock
+	}{
+		// Paired control: a cache in the current projection is served as is.
+		{"current cache", fresh},
+		{"older build's cache", stale},
+	} {
+		dir := t.TempDir()
+		writeCache(dir, tc.blocks)
+		c := NewBlockCache(dir, chain, 0, -1)
+		for height, want := range fresh {
+			got, err := GetBlock(context.Background(), c, height)
+			if err != nil {
+				t.Errorf("%s, height %d: %v", tc.name, height, err)
+				continue
+			}
+			if !proto.Equal(got, want) {
+				t.Errorf("%s, height %d: served %d PQ outputs, the node's block projects to %d",
+					tc.name, height, len(got.Vtx[0].PqVout), len(want.Vtx[0].PqVout))
+			}
+		}
+		c.Close()
 	}
 }
