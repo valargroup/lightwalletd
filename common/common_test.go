@@ -25,6 +25,7 @@ import (
 	"github.com/zcash/lightwalletd/walletrpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 )
 
 // ------------------------------------------ Setup
@@ -1387,5 +1388,89 @@ func TestGetBlockRangeCanonicalizesPoolTypes(t *testing.T) {
 	}
 	if len(span.PoolTypes) != 1 {
 		t.Fatalf("GetBlockRange filtered against %d pool types, expected 1", len(span.PoolTypes))
+	}
+}
+
+// nonPQPoolFilters are pool sets that do not name PQ_TRANSPARENT.
+var nonPQPoolFilters = [][]walletrpc.PoolType{
+	nil,
+	{walletrpc.PoolType_SAPLING, walletrpc.PoolType_ORCHARD, walletrpc.PoolType_IRONWOOD},
+	{walletrpc.PoolType_TRANSPARENT},
+	{walletrpc.PoolType_TRANSPARENT, walletrpc.PoolType_SAPLING, walletrpc.PoolType_ORCHARD, walletrpc.PoolType_IRONWOOD},
+	{walletrpc.PoolType_ORCHARD},
+	{walletrpc.PoolType_IRONWOOD},
+}
+
+// indexer-testing-8: the pool contract of service.proto. A request that does
+// not name PQ_TRANSPARENT gets no PQ field; a request that names only
+// PQ_TRANSPARENT gets each transaction with PQ fields, with both PQ lists
+// unchanged and nothing else, and no transaction without them.
+func TestFilterTxPoolPQContractOnV7Vectors(t *testing.T) {
+	data, err := os.ReadFile("../testdata/tx_v7.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var file struct {
+		Vectors []struct {
+			Name       string `json:"name"`
+			PqInCount  int    `json:"pqInCount"`
+			PqOutCount int    `json:"pqOutCount"`
+			Tx         string `json:"tx"`
+		} `json:"vectors"`
+	}
+	if err := json.Unmarshal(data, &file); err != nil {
+		t.Fatal(err)
+	}
+	sawPQ, sawNoPQ := false, false
+	for _, v := range file.Vectors {
+		raw, err := hex.DecodeString(v.Tx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tx := parser.NewTransaction()
+		if rest, err := tx.ParseFromSlice(raw); err != nil || len(rest) != 0 {
+			t.Fatalf("%s: parse: %v, %d bytes left", v.Name, err, len(rest))
+		}
+		c := tx.ToCompact(1)
+		hasPQ := v.PqInCount+v.PqOutCount > 0
+		sawPQ = sawPQ || hasPQ
+		sawNoPQ = sawNoPQ || !hasPQ
+		for _, pools := range nonPQPoolFilters {
+			if f := FilterTxPool(c, pools); f != nil && (len(f.PqVin) != 0 || len(f.PqVout) != 0) {
+				t.Errorf("%s: FilterTxPool(%v) kept %d PQ inputs and %d PQ outputs", v.Name, pools, len(f.PqVin), len(f.PqVout))
+			}
+		}
+		pq := FilterTxPool(c, []walletrpc.PoolType{walletrpc.PoolType_PQ_TRANSPARENT})
+		if !hasPQ {
+			if pq != nil {
+				t.Errorf("%s: PQ_TRANSPARENT returned a transaction without PQ fields", v.Name)
+			}
+			continue
+		}
+		if pq == nil {
+			t.Errorf("%s: PQ_TRANSPARENT dropped a transaction with PQ fields", v.Name)
+			continue
+		}
+		if len(pq.PqVin) != v.PqInCount || len(pq.PqVout) != v.PqOutCount {
+			t.Errorf("%s: PQ_TRANSPARENT kept %d PQ inputs and %d PQ outputs, want %d and %d",
+				v.Name, len(pq.PqVin), len(pq.PqVout), v.PqInCount, v.PqOutCount)
+			continue
+		}
+		for i := range pq.PqVin {
+			if !proto.Equal(pq.PqVin[i], c.PqVin[i]) {
+				t.Errorf("%s: PqVin[%d] changed", v.Name, i)
+			}
+		}
+		for i := range pq.PqVout {
+			if !proto.Equal(pq.PqVout[i], c.PqVout[i]) {
+				t.Errorf("%s: PqVout[%d] changed", v.Name, i)
+			}
+		}
+		if n := len(pq.Vin) + len(pq.Vout) + len(pq.Spends) + len(pq.Outputs) + len(pq.Actions) + len(pq.IronwoodActions); n != 0 {
+			t.Errorf("%s: PQ_TRANSPARENT kept %d non-PQ entries", v.Name, n)
+		}
+	}
+	if !sawPQ || !sawNoPQ {
+		t.Fatalf("the vectors need transactions with and without PQ fields (with %v, without %v)", sawPQ, sawNoPQ)
 	}
 }

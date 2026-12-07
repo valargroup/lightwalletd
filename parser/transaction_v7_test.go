@@ -1222,3 +1222,228 @@ func TestZip248V7CompactBlockWithPQCoinbase(t *testing.T) {
 		t.Errorf("PQ compact tx %v", c)
 	}
 }
+
+// The v7-parser-properties family: indexer-testing-6 to indexer-testing-11.
+
+// v7PropertyCase is one v7 transaction with the counts its source states:
+// legacy inputs and PQ inputs.
+type v7PropertyCase struct {
+	name        string
+	raw         []byte
+	vin, pqVin  int
+	pqOut       int
+	fromVectors bool
+}
+
+// v7PropertyCorpus returns every committed v7 vector and every synthetic v7
+// sample of this file.
+func v7PropertyCorpus(t testing.TB) []v7PropertyCase {
+	t.Helper()
+	var out []v7PropertyCase
+	for _, v := range loadV7ReferenceVectors(t).Vectors {
+		raw, err := hex.DecodeString(v.Tx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out = append(out, v7PropertyCase{"vector " + v.Name, raw, v.TxInCount, v.PqInCount, v.PqOutCount, true})
+	}
+	samples := v7SampleTransactions()
+	mixed := v7TransparentEffectsWithPQ(v7SampleIn, v7SampleOut, v7SamplePQIn, v7SamplePQOut, v7SampleLockTime)
+	pqSpend := v7TransparentEffectsWithPQ(nil, nil, v7SamplePQIn, v7SamplePQOut, v7SampleLockTime)
+	pqOutputs := v7TransparentEffectsWithPQ(nil, nil, nil, v7SamplePQOut, 0)
+	return append(out,
+		v7PropertyCase{"coinbase sample", samples[0], 0, 0, 0, false},
+		v7PropertyCase{"all-pools sample", samples[1], 1, 0, 0, false},
+		v7PropertyCase{"mixed legacy and PQ", buildV7Tx(v7TestBranchID,
+			[]v7TestDelta{{bundleTypeTransparent, 0, 100}, {bundleTypeFee, 0, -100}},
+			[]v7TestBundle{{bundleTypeTransparent, 0, mixed}},
+			[]v7TestBundle{{bundleTypeTransparent, 0, v7SampleAuth}}), 1, 2, 2, false},
+		v7PropertyCase{"PQ-only spend", buildV7Tx(v7TestBranchID, nil,
+			[]v7TestBundle{{bundleTypeTransparent, 0, pqSpend}},
+			[]v7TestBundle{{bundleTypeTransparent, 0, v7SampleAuth}}), 0, 2, 2, false},
+		v7PropertyCase{"PQ outputs only", buildV7Tx(v7TestBranchID, nil,
+			[]v7TestBundle{{bundleTypeTransparent, 0, pqOutputs}}, nil), 0, 0, 2, false},
+		v7PropertyCase{"PQ coinbase", buildV7Tx(v7TestBranchID,
+			[]v7TestDelta{{bundleTypeTransparent, 0, -400}, {bundleTypeCoinbase, 0, 400}},
+			[]v7TestBundle{
+				{bundleTypeTransparent, 0, v7TransparentEffectsWithPQ(nil, nil, nil, v7SamplePQOut[:1], 0)},
+				{bundleTypeCoinbase, 0, v7CoinbaseEffects(v7SampleHeight, v7SampleSubsidy, nil, nil, nil, nil)},
+			}, nil), 0, 0, 1, false},
+	)
+}
+
+// indexer-testing-6: the parser consumes exactly one encoding. Bytes() is
+// the consumed prefix, and bytes after the transaction come back unchanged.
+func TestZip248V7ParsesExactlyOneTransaction(t *testing.T) {
+	for _, c := range v7PropertyCorpus(t) {
+		for _, trailer := range [][]byte{nil, {0x00}, {0xde, 0xad, 0xbe, 0xef}, c.raw[:16]} {
+			want := append([]byte{}, trailer...)
+			input := append(append([]byte{}, c.raw...), trailer...)
+			tx := NewTransaction()
+			rest, err := tx.ParseFromSlice(input)
+			if err != nil {
+				t.Errorf("%s with %d trailing bytes: %v", c.name, len(trailer), err)
+				continue
+			}
+			if !bytes.Equal(rest, want) {
+				t.Errorf("%s: remainder %x, want %x", c.name, rest, want)
+			}
+			if !bytes.Equal(tx.Bytes(), c.raw) {
+				t.Errorf("%s: Bytes() has %d bytes, want the %d-byte transaction", c.name, len(tx.Bytes()), len(c.raw))
+			}
+		}
+	}
+}
+
+// indexer-testing-7: PQ output j of a transaction is outpoint n + j, where n
+// counts its legacy outputs (P:304); each commitment is 32 bytes (P:251); PQ
+// inputs go to PqVin only.
+func TestZip248V7CompactPQOutpoints(t *testing.T) {
+	for _, c := range v7PropertyCorpus(t) {
+		ctx := parseV7Tx(t, c.raw).ToCompact(1)
+		if len(ctx.Vin) != c.vin || len(ctx.PqVin) != c.pqVin || len(ctx.PqVout) != c.pqOut {
+			t.Errorf("%s: vin %d, pqVin %d, pqVout %d; want %d, %d, %d",
+				c.name, len(ctx.Vin), len(ctx.PqVin), len(ctx.PqVout), c.vin, c.pqVin, c.pqOut)
+		}
+		for j, o := range ctx.PqVout {
+			if want := uint32(len(ctx.Vout) + j); o.Index != want {
+				t.Errorf("%s: PqVout[%d].Index = %d, want %d", c.name, j, o.Index, want)
+			}
+			if len(o.Commitment) != 32 {
+				t.Errorf("%s: PqVout[%d] commitment has %d bytes", c.name, j, len(o.Commitment))
+			}
+		}
+		for _, pq := range ctx.PqVin {
+			for _, in := range ctx.Vin {
+				if bytes.Equal(pq.PrevoutTxid, in.PrevoutTxid) && pq.PrevoutIndex == in.PrevoutIndex {
+					t.Errorf("%s: PQ input %x:%d appears in Vin", c.name, pq.PrevoutTxid, pq.PrevoutIndex)
+				}
+			}
+		}
+	}
+}
+
+// indexer-testing-9: a proper prefix of a length-delimited encoding is not
+// an encoding, and no single-byte substitution makes the parser panic.
+func TestZip248V7ReferenceVectorPrefixesAndMutations(t *testing.T) {
+	for _, c := range v7PropertyCorpus(t) {
+		if !c.fromVectors {
+			continue
+		}
+		for n := 0; n < len(c.raw); n++ {
+			if _, err := NewTransaction().ParseFromSlice(c.raw[:n]); err == nil {
+				t.Fatalf("%s: %d-byte prefix of %d bytes parsed", c.name, n, len(c.raw))
+			}
+		}
+		mutated := append([]byte{}, c.raw...)
+		for i, orig := range c.raw {
+			for _, b := range []byte{0x00, 0x01, 0x07, 0xfc, 0xfd, 0xfe, 0xff, orig ^ 0x80} {
+				mutated[i] = b
+				func() {
+					defer func() {
+						if r := recover(); r != nil {
+							t.Fatalf("%s: byte %d set to %02x panics: %v", c.name, i, b, r)
+						}
+					}()
+					tx := NewTransaction()
+					if _, err := tx.ParseFromSlice(mutated); err == nil {
+						tx.ToCompact(1)
+					}
+				}()
+			}
+			mutated[i] = orig
+		}
+	}
+}
+
+// indexer-testing-10: pq_out_count and pq_in_count are CompactSize values
+// (P:251), read in their 1-byte form up to 252 and their 3-byte form from
+// 253; PQ output indices continue from the legacy outputs without a gap.
+func TestZip248V7PQCountCompactSizeBoundary(t *testing.T) {
+	for _, tc := range []struct {
+		n    int
+		wire []byte // the hand-encoded CompactSize count
+	}{
+		{252, []byte{0xfc}},
+		{253, []byte{0xfd, 0xfd, 0x00}},
+		{254, []byte{0xfd, 0xfe, 0x00}},
+	} {
+		outs := make([]pqTxOut, tc.n)
+		for j := range outs {
+			outs[j] = pqTxOut{Value: uint64(1000 + j), Format: 0, Scheme: 1, Commitment: bytes.Repeat([]byte{byte(j)}, 32)}
+		}
+		payload := v7TransparentEffectsWithPQ(nil, v7SampleOut, nil, outs, 0)
+		// tx_in_count, tx_out_count, two legacy outputs of 10 and 11 bytes,
+		// pq_in_count, then pq_out_count.
+		const countAt = 1 + 1 + 10 + 11 + 1
+		if !bytes.Equal(payload[countAt:countAt+len(tc.wire)], tc.wire) {
+			t.Fatalf("%d outputs: count bytes %x, want %x", tc.n, payload[countAt:countAt+len(tc.wire)], tc.wire)
+		}
+		tx := parseV7Tx(t, buildV7Tx(v7TestBranchID, nil, []v7TestBundle{{bundleTypeTransparent, 0, payload}}, nil))
+		c := tx.ToCompact(1)
+		if len(c.Vout) != 2 || len(c.PqVout) != tc.n {
+			t.Fatalf("%d outputs: vout %d, pqVout %d", tc.n, len(c.Vout), len(c.PqVout))
+		}
+		for j, o := range c.PqVout {
+			if o.Index != uint32(2+j) || o.Value != uint64(1000+j) || !bytes.Equal(o.Commitment, outs[j].Commitment) {
+				t.Fatalf("%d outputs: PqVout[%d] = index %d, value %d", tc.n, j, o.Index, o.Value)
+			}
+		}
+	}
+
+	ins := make([]txIn, 253)
+	for i := range ins {
+		ins[i] = txIn{PrevTxHash: fillHash32(byte(i)), PrevTxOutIndex: uint32(i)}
+	}
+	payload := v7TransparentEffectsWithPQ(nil, nil, ins, nil, v7SampleLockTime)
+	// tx_in_count, tx_out_count, then pq_in_count.
+	if !bytes.Equal(payload[2:5], []byte{0xfd, 0xfd, 0x00}) {
+		t.Fatalf("pq_in_count bytes %x, want fd fd 00", payload[2:5])
+	}
+	c := parseV7Tx(t, buildV7Tx(v7TestBranchID, nil,
+		[]v7TestBundle{{bundleTypeTransparent, 0, payload}},
+		[]v7TestBundle{{bundleTypeTransparent, 0, v7SampleAuth}})).ToCompact(1)
+	if len(c.Vin) != 0 || len(c.PqVin) != 253 {
+		t.Fatalf("vin %d, pqVin %d; want 0, 253", len(c.Vin), len(c.PqVin))
+	}
+	for i, in := range c.PqVin {
+		if !bytes.Equal(in.PrevoutTxid, hash32.ToSlice(ins[i].PrevTxHash)) || in.PrevoutIndex != uint32(i) {
+			t.Fatalf("PqVin[%d] = %x:%d", i, in.PrevoutTxid, in.PrevoutIndex)
+		}
+	}
+}
+
+// indexer-testing-11: the transparent bundle variant fixes a PQ output at 42
+// bytes, and the indexer keeps undefined (format, scheme) pairs raw; nodes
+// check the pair by height (D-09).
+func TestZip248V7KeepsUndefinedPQPairsRaw(t *testing.T) {
+	commitment := bytes.Repeat([]byte{0x5a}, 32)
+	for _, pair := range [][2]byte{{0, 0}, {0, 2}, {0, 0xFF}, {1, 1}} {
+		// value (8 bytes), format, scheme, commitment (32 bytes): 42 bytes.
+		wire := binary.LittleEndian.AppendUint64(nil, 777)
+		wire = append(append(wire, pair[0], pair[1]), commitment...)
+		if len(wire) != 42 {
+			t.Fatalf("hand-built output has %d bytes", len(wire))
+		}
+		trailer := []byte{0x01, 0x02, 0x03}
+		var o pqTxOut
+		rest, err := o.ParseFromSlice(append(append([]byte{}, wire...), trailer...))
+		if err != nil || !bytes.Equal(rest, trailer) {
+			t.Errorf("pair %v: ParseFromSlice = rest %x, %v; want rest %x", pair, rest, err, trailer)
+		}
+		if _, err := new(pqTxOut).ParseFromSlice(wire[:41]); err == nil {
+			t.Errorf("pair %v: a 41-byte output parsed", pair)
+		}
+		out := pqTxOut{Value: 777, Format: pair[0], Scheme: pair[1], Commitment: commitment}
+		payload := v7TransparentEffectsWithPQ(nil, nil, nil, []pqTxOut{out}, 0)
+		c := parseV7Tx(t, buildV7Tx(v7TestBranchID, nil, []v7TestBundle{{bundleTypeTransparent, 0, payload}}, nil)).ToCompact(1)
+		if len(c.PqVout) != 1 {
+			t.Errorf("pair %v: %d PQ outputs", pair, len(c.PqVout))
+			continue
+		}
+		got := c.PqVout[0]
+		if got.Format != uint32(pair[0]) || got.Scheme != uint32(pair[1]) || got.Value != 777 || !bytes.Equal(got.Commitment, commitment) {
+			t.Errorf("pair %v: compact output format %d, scheme %d, value %d", pair, got.Format, got.Scheme, got.Value)
+		}
+	}
+}
